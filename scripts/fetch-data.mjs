@@ -9,7 +9,7 @@ const SITE_URL = process.env.SITE_URL || 'https://johntsai0320.github.io/stock/'
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36';
 const PRICE_INDEX_KEYS = new Set(['TWII', 'DJI', 'GSPC', 'IXIC', 'SOX', 'VIX', 'VIXTWN']);
 
-// key, Yahoo symbol, 顯示名稱, 分組, TWSE MIS 代碼
+// key, Yahoo symbol, 顯示名稱, 分組, TWSE MIS 代碼 / 美股 23/5 資產類別
 export const SYMBOLS = [
   { key: 'TWII', y: '^TWII', name: '台灣加權指數', group: 'tw', mis: 'tse_t00.tw' },
   { key: 'TPEX', y: 'IX0043.TWO', name: '台灣櫃買指數', group: 'tw', mis: 'otc_o00.tw' },
@@ -20,9 +20,9 @@ export const SYMBOLS = [
   { key: 'IXIC', y: '^IXIC', name: '那斯達克', group: 'usidx' },
   { key: 'SOX', y: '^SOX', name: '費城半導體', group: 'usidx' },
   { key: 'VIX', y: '^VIX', name: 'VIX 恐慌指數', group: 'usidx' },
-  { key: 'TSM', y: 'TSM', name: '台積電 ADR', group: 'us' },
-  { key: 'VT', y: 'VT', name: 'Vanguard 全世界股票', group: 'us' },
-  { key: 'QQQM', y: 'QQQM', name: 'Invesco 那斯達克100', group: 'us' },
+  { key: 'TSM', y: 'TSM', name: '台積電 ADR', group: 'us', assetClass: 'stocks' },
+  { key: 'VT', y: 'VT', name: 'Vanguard 全世界股票', group: 'us', assetClass: 'etf' },
+  { key: 'QQQM', y: 'QQQM', name: 'Invesco 那斯達克100', group: 'us', assetClass: 'etf' },
   { key: 'USDTWD', y: 'TWD=X', name: '美元/台幣', group: 'fx' },
 ];
 
@@ -36,10 +36,67 @@ const posNum = (v) => {
   const n = num(v);
   return n != null && n > 0 ? n : null;
 };
+const moneyNum = (v) => {
+  if (v === null || v === undefined || v === '') return null;
+  return posNum(String(v).replace(/[$\s]/g, ''));
+};
 const validVix = (v) => v != null && Number.isFinite(v) && v > 0 && Math.abs(v) < 9000;
 
 function dateInTz(ms, tz = 'UTC') {
   return new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ms));
+}
+
+function tzParts(ms, tz = 'UTC') {
+  const p = new Intl.DateTimeFormat('en-CA', {
+    timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, weekday: 'short',
+  }).formatToParts(new Date(ms)).reduce((a, x) => ((a[x.type] = x.value), a), {});
+  return { date: `${p.year}-${p.month}-${p.day}`, hh: +p.hour % 24, mm: +p.minute, ss: +p.second, wd: p.weekday };
+}
+
+function addDaysIso(iso, delta) {
+  const [y, m, d] = iso.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + delta)).toISOString().slice(0, 10);
+}
+
+// 美股 23/5 交易時段（美東時間：週日 21:00 至週五 20:00，週一至四 20:00–21:00 休市維護；21:00 後歸入次一交易日）
+function us235Session(ms = Date.now()) {
+  const p = tzParts(ms, 'America/New_York');
+  const m = p.hh * 60 + p.mm;
+  const wd = p.wd;
+  if (wd === 'Sat') return { phase: 'closed', label: '已收盤', live: false, tradeDate: addDaysIso(p.date, -1) };
+  if (wd === 'Sun' && m < 21 * 60) return { phase: 'closed', label: '已收盤', live: false, tradeDate: addDaysIso(p.date, -2) };
+  if (wd === 'Fri' && m >= 20 * 60) return { phase: 'closed', label: '已收盤', live: false, tradeDate: p.date };
+  if (m >= 20 * 60 && m < 21 * 60) return { phase: 'pause', label: '休市維護', live: false, tradeDate: p.date };
+  if (m >= 21 * 60) return { phase: 'overnight', label: '夜盤交易', live: true, tradeDate: addDaysIso(p.date, 1) };
+  if (m < 4 * 60) return { phase: 'overnight', label: '夜盤交易', live: true, tradeDate: p.date };
+  if (m < 9 * 60 + 30) return { phase: 'pre', label: '盤前交易', live: true, tradeDate: p.date };
+  if (m < 16 * 60) return { phase: 'regular', label: '交易中', live: true, tradeDate: p.date };
+  return { phase: 'post', label: '盤後交易', live: true, tradeDate: p.date };
+}
+
+const usTradeDate = (ms) => us235Session(ms).tradeDate;
+
+function tzOffsetMs(utcMs, tz) {
+  const p = tzParts(utcMs, tz);
+  const asUtc = Date.UTC(+p.date.slice(0, 4), +p.date.slice(5, 7) - 1, +p.date.slice(8, 10), p.hh, p.mm, p.ss);
+  return asUtc - Math.floor(utcMs / 1000) * 1000;
+}
+
+function etWallMsToUtc(fakeUtcMs) {
+  const off1 = tzOffsetMs(fakeUtcMs, 'America/New_York');
+  const off2 = tzOffsetMs(fakeUtcMs - off1, 'America/New_York');
+  return fakeUtcMs - off2;
+}
+
+function parseNasdaqEtTime(str) {
+  const m = String(str || '').match(/^([A-Za-z]+)\s+(\d{1,2}),\s*(\d{4})\s+(\d{1,2}):(\d{2})\s*(AM|PM)\s*ET/i);
+  if (!m) return null;
+  const mon = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'].indexOf(m[1].toLowerCase().slice(0, 3));
+  if (mon < 0) return null;
+  let hh = +m[4] % 12;
+  if (m[6].toUpperCase() === 'PM') hh += 12;
+  return etWallMsToUtc(Date.UTC(+m[3], mon, +m[2], hh, +m[5], 0));
 }
 
 function rocToIso(roc) {
@@ -66,13 +123,58 @@ async function fetchJSON(url, opts = {}, tries = 3) {
   throw err;
 }
 
+// ---------- Nasdaq 23/5 即時行情與夜盤走勢（夜盤 21:00 ET – 04:00 ET 納入 SIP 完整成交）----------
+async function fetchNasdaqUs235(def) {
+  const ac = def.assetClass || 'stocks';
+  const hdrs = { Referer: 'https://www.nasdaq.com/', Origin: 'https://www.nasdaq.com', Accept: 'application/json' };
+  const [infoRes, chartRes, rtRes] = await Promise.allSettled([
+    fetchJSON(`https://api.nasdaq.com/api/quote/${encodeURIComponent(def.y)}/info?assetclass=${ac}`, { headers: hdrs }, 2),
+    fetchJSON(`https://api.nasdaq.com/api/quote/${encodeURIComponent(def.y)}/chart?assetclass=${ac}`, { headers: hdrs }, 2),
+    fetchJSON(`https://api.nasdaq.com/api/quote/${encodeURIComponent(def.y)}/realtime-trades?assetclass=${ac}&limit=1`, { headers: hdrs }, 2),
+  ]);
+
+  const info = infoRes.status === 'fulfilled' ? infoRes.value?.data : null;
+  const chart = chartRes.status === 'fulfilled' ? chartRes.value?.data : null;
+  const rtRow = rtRes.status === 'fulfilled' ? rtRes.value?.data?.topTable?.rows?.[0] : null;
+  if (!info && !chart) return null;
+
+  const price = moneyNum(info?.primaryData?.lastSalePrice) ?? moneyNum(chart?.lastSalePrice);
+  const time = parseNasdaqEtTime(info?.primaryData?.lastTradeTimestamp)
+    ?? parseNasdaqEtTime(chart?.timeAsOf);
+  const prevClose = moneyNum(rtRow?.previousClose);
+  const hlMatch = String(rtRow?.todayHighLow || '').match(/\$?([\d,.]+)\s*\/\s*\$?([\d,.]+)/);
+  let high = hlMatch ? moneyNum(hlMatch[1]) : null;
+  let low = hlMatch ? moneyNum(hlMatch[2]) : null;
+  if (high != null && low != null && high < low) [high, low] = [low, high];
+
+  const intraday = [];
+  for (const p of chart?.chart || []) {
+    const v = moneyNum(p?.y);
+    if (!Number.isFinite(p?.x) || v == null) continue;
+    intraday.push([etWallMsToUtc(p.x), +v.toFixed(4)]);
+  }
+  intraday.sort((a, b) => a[0] - b[0]);
+
+  const vol = num(rtRow?.nlsVolume) ?? num(info?.primaryData?.volume);
+  return {
+    price,
+    prevClose,
+    high,
+    low,
+    volume: vol != null && vol >= 0 ? Math.round(vol) : null,
+    time: time ?? (intraday.length ? intraday[intraday.length - 1][0] : null),
+    marketStatus: info?.marketStatus || null,
+    intraday,
+  };
+}
+
 // ---------- Yahoo ----------
-async function yahooChart(symbol, range, interval) {
+async function yahooChart(symbol, range, interval, includePrePost = false) {
   const hosts = ['query1', 'query2'];
   let lastErr;
   for (const h of hosts) {
     try {
-      const url = `https://${h}.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${range}&interval=${interval}&includePrePost=false`;
+      const url = `https://${h}.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${range}&interval=${interval}&includePrePost=${includePrePost}`;
       const j = await fetchJSON(url, {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -93,7 +195,7 @@ function parseIntraday(r) {
   const ts = r.timestamp || [];
   const c = r.indicators?.quote?.[0]?.close || [];
   const out = [];
-  for (let i = 0; i < ts.length; i++) if (c[i] != null) out.push([ts[i] * 1000, +c[i].toFixed(4)]);
+  for (let i = 0; i < ts.length; i++) if (c[i] != null && c[i] > 0) out.push([ts[i] * 1000, +c[i].toFixed(4)]);
   return out;
 }
 
@@ -108,10 +210,12 @@ function parseDaily(r) {
   return out;
 }
 
-async function fetchYahoo(def) {
-  const [intra, daily] = await Promise.all([
-    yahooChart(def.y, '1d', '1m').catch(() => yahooChart(def.y, '1d', '5m')),
+async function fetchYahoo(def, prevQuote = null) {
+  const isUs235 = def.group === 'us';
+  const [intra, daily, nq] = await Promise.all([
+    yahooChart(def.y, '1d', '1m', isUs235).catch(() => yahooChart(def.y, '1d', '5m', isUs235)),
     yahooChart(def.y, '2y', '1d').catch(() => yahooChart(def.y, '1y', '1d')).catch(() => null),
+    isUs235 ? fetchNasdaqUs235(def).catch(() => null) : Promise.resolve(null),
   ]);
   const m = intra.meta;
   const tz = m.exchangeTimezoneName || 'UTC';
@@ -135,17 +239,126 @@ async function fetchYahoo(def) {
     }
   }
 
-  const intraday = parseIntraday(intra);
+  let intraday = parseIntraday(intra);
   const quotes = intra.indicators?.quote?.[0] || {};
-  const highs = (quotes.high || []).filter((v) => v != null);
-  const lows = (quotes.low || []).filter((v) => v != null);
-  const opens = (quotes.open || []).filter((v) => v != null);
+  const highs = (quotes.high || []).filter((v) => v != null && v > 0);
+  const lows = (quotes.low || []).filter((v) => v != null && v > 0);
+  const opens = (quotes.open || []).filter((v) => v != null && v > 0);
 
   // 開盤價優先採用當日日線官方開盤價（避免 ^IXIC / 美股首根 1 分 K 與開盤集合競價落差）
   const todayDaily = regDate ? dailyBars.find((b) => dateInTz(b[0], tz) === regDate) : null;
-  const open = todayDaily && todayDaily[1] > 0
+  let open = todayDaily && todayDaily[1] > 0
     ? +todayDaily[1].toFixed(4)
     : (opens.length ? +opens[0].toFixed(4) : null);
+  let price = posNum(m.regularMarketPrice) ?? num(m.regularMarketPrice);
+  let high = posNum(m.regularMarketDayHigh) ?? (highs.length ? +Math.max(...highs).toFixed(4) : null);
+  let low = posNum(m.regularMarketDayLow) ?? (lows.length ? +Math.min(...lows).toFixed(4) : null);
+  let volume = num(m.regularMarketVolume);
+  let time = regTimeMs;
+  let source = 'Yahoo Finance';
+  const session = m.currentTradingPeriod?.regular
+    ? { start: m.currentTradingPeriod.regular.start * 1000, end: m.currentTradingPeriod.regular.end * 1000 }
+    : null;
+
+  if (isUs235) {
+    const usSess = us235Session(Date.now());
+    const sessStartDate = session?.start ? dateInTz(session.start, 'America/New_York') : null;
+    const nqTradeDate = nq?.time ? usTradeDate(nq.time) : null;
+    const isHoliday = usSess.live && (
+      nq?.marketStatus === 'Market Closed'
+      || (sessStartDate && sessStartDate > usSess.tradeDate && nqTradeDate !== usSess.tradeDate)
+    );
+    const activeTradeDate = isHoliday ? (regDate || usSess.tradeDate) : usSess.tradeDate;
+    const isExtendedPreOpen = !isHoliday && Boolean(regDate && activeTradeDate > regDate);
+    const fullPrice = posNum(m.fulldayPrice);
+
+    // 夜盤／盤前尚未開正規盤時，昨收須取前一交易日正規收盤（regularMarketPrice），不可誤用前兩日 previousClose
+    if (isExtendedPreOpen) {
+      const lastDailyClose = dailyBars.length ? dailyBars[dailyBars.length - 1][4] : null;
+      prevClose = nq?.prevClose ?? posNum(m.regularMarketPrice) ?? posNum(lastDailyClose) ?? prevClose;
+      if (nq?.price != null) {
+        price = nq.price;
+        time = nq.time || Date.now();
+        source = 'Yahoo / Nasdaq 23/5';
+      } else if (fullPrice != null) {
+        price = fullPrice;
+        if (fullPrice !== m.regularMarketPrice) time = Date.now();
+      }
+    } else {
+      if (nq?.prevClose != null) prevClose = nq.prevClose;
+      if (usSess.phase === 'regular' && !isHoliday) {
+        if (nq?.price != null && nq.time && nq.time > regTimeMs) {
+          price = nq.price;
+          time = nq.time;
+          source = 'Yahoo / Nasdaq 23/5';
+        }
+      } else if (nq?.price != null && (!regTimeMs || (nq.time && nq.time >= regTimeMs))) {
+        price = nq.price;
+        time = nq.time || regTimeMs;
+        source = 'Yahoo / Nasdaq 23/5';
+      } else if (fullPrice != null) {
+        price = fullPrice;
+        if (usSess.live && !isHoliday && fullPrice !== m.regularMarketPrice) {
+          time = Math.max(regTimeMs, prevQuote?.time || 0, Date.now());
+        }
+      }
+    }
+
+    // 合併同交易日（含 21:00 ET 起夜盤）分時走勢：上版快照 + Nasdaq 23/5 + Yahoo 盤前/正規/盤後
+    const ptMap = new Map();
+    for (const p of Array.isArray(prevQuote?.intraday) ? prevQuote.intraday : []) {
+      if (Array.isArray(p) && p[1] > 0 && usTradeDate(p[0]) === activeTradeDate) ptMap.set(p[0], p);
+    }
+    for (const p of nq?.intraday || []) {
+      if (usTradeDate(p[0]) === activeTradeDate) ptMap.set(p[0], p);
+    }
+    for (const p of intraday) {
+      if (usTradeDate(p[0]) === activeTradeDate) ptMap.set(p[0], p);
+    }
+    if (price != null && time && usTradeDate(time) === activeTradeDate) {
+      const prevPt = ptMap.get(time);
+      if (!prevPt || prevPt[1] !== price) ptMap.set(time, [time, +price.toFixed(4)]);
+    }
+    intraday = [...ptMap.values()].sort((a, b) => a[0] - b[0]).slice(-1440);
+
+    if (isExtendedPreOpen) {
+      const vals = intraday.map((p) => p[1]);
+      if (price != null) vals.push(price);
+      open = intraday.length ? intraday[0][1] : (price ?? null);
+      const hiCands = [nq?.high, ...(vals.length ? [Math.max(...vals)] : [])].filter((v) => v != null && v > 0);
+      const loCands = [nq?.low, ...(vals.length ? [Math.min(...vals)] : [])].filter((v) => v != null && v > 0);
+      high = hiCands.length ? +Math.max(...hiCands).toFixed(4) : price;
+      low = loCands.length ? +Math.min(...loCands).toFixed(4) : price;
+      volume = nq?.volume ?? null;
+    } else if (price != null) {
+      if (high != null) high = +Math.max(high, nq?.high ?? -Infinity, price).toFixed(4);
+      if (low != null) low = +Math.min(low, nq?.low ?? Infinity, price).toFixed(4);
+      if (volume == null && nq?.volume != null) volume = nq.volume;
+    }
+
+    return {
+      key: def.key,
+      name: def.name,
+      symbol: def.y,
+      group: def.group,
+      currency: m.currency,
+      price,
+      prevClose,
+      open,
+      high,
+      low,
+      volume,
+      time,
+      session,
+      tradeDate: activeTradeDate,
+      sessionPhase: isHoliday ? 'closed' : usSess.phase,
+      marketStatus: nq?.marketStatus || (isHoliday ? 'Market Closed' : null),
+      tz,
+      source,
+      intraday,
+      daily: dailyBars,
+    };
+  }
 
   return {
     key: def.key,
@@ -153,18 +366,16 @@ async function fetchYahoo(def) {
     symbol: def.y,
     group: def.group,
     currency: m.currency,
-    price: num(m.regularMarketPrice),
+    price,
     prevClose,
     open,
-    high: num(m.regularMarketDayHigh) ?? (highs.length ? +Math.max(...highs).toFixed(4) : null),
-    low: num(m.regularMarketDayLow) ?? (lows.length ? +Math.min(...lows).toFixed(4) : null),
-    volume: num(m.regularMarketVolume),
-    time: regTimeMs,
-    session: m.currentTradingPeriod?.regular
-      ? { start: m.currentTradingPeriod.regular.start * 1000, end: m.currentTradingPeriod.regular.end * 1000 }
-      : null,
+    high,
+    low,
+    volume,
+    time,
+    session,
     tz,
-    source: 'Yahoo Finance',
+    source,
     intraday,
     daily: dailyBars,
   };
@@ -1351,7 +1562,9 @@ async function main() {
   const quotes = {};
   const errors = [];
 
-  const results = await Promise.allSettled(SYMBOLS.map(fetchYahoo));
+  const results = await Promise.allSettled(
+    SYMBOLS.map((def) => fetchYahoo(def, prev?.version === SCHEMA_VERSION ? prev.quotes?.[def.key] : null))
+  );
   results.forEach((r, i) => {
     if (r.status === 'fulfilled') quotes[SYMBOLS[i].key] = r.value;
     else {

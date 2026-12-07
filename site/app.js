@@ -34,11 +34,12 @@
     SOX: { name: '費城半導體', symbol: '^SOX', y: '^SOX', tz: 'America/New_York' },
     FGI: { name: 'CNN 恐慌貪婪指數', symbol: 'CNN Fear & Greed', tz: 'America/New_York' },
     VIX: { name: 'VIX 恐慌指數', symbol: '^VIX', y: '^VIX', tz: 'America/Chicago' },
-    TSM: { name: '台積電 ADR', symbol: 'TSM', y: 'TSM', tz: 'America/New_York' },
-    VT: { name: 'Vanguard 全世界股票', symbol: 'VT', y: 'VT', tz: 'America/New_York' },
-    QQQM: { name: 'Invesco 那斯達克100', symbol: 'QQQM', y: 'QQQM', tz: 'America/New_York' },
+    TSM: { name: '台積電 ADR', symbol: 'TSM', y: 'TSM', group: 'us', tz: 'America/New_York' },
+    VT: { name: 'Vanguard 全世界股票', symbol: 'VT', y: 'VT', group: 'us', tz: 'America/New_York' },
+    QQQM: { name: 'Invesco 那斯達克100', symbol: 'QQQM', y: 'QQQM', group: 'us', tz: 'America/New_York' },
     USDTWD: { name: '美元/台幣', symbol: 'TWD=X', y: 'TWD=X', tz: 'Europe/London' },
   };
+  const US_235_KEYS = new Set(['TSM', 'VT', 'QQQM']);
   const Y2KEY = Object.fromEntries(Object.entries(META).filter(([, m]) => m.y).map(([k, m]) => [m.y, k]));
   // Yahoo 有時回傳 USDTWD=X
   Y2KEY['USDTWD=X'] = 'USDTWD';
@@ -211,6 +212,30 @@
     return `${Math.round(s / 3600)} 小時前`;
   };
 
+  function addDaysIso(iso, delta) {
+    const [y, m, d] = iso.split('-').map(Number);
+    return new Date(Date.UTC(y, m - 1, d + delta)).toISOString().slice(0, 10);
+  }
+  function us235Session(ms = Date.now()) {
+    const p = tzParts(ms, 'America/New_York');
+    const m = p.hh * 60 + p.mm;
+    const wd = p.wd;
+    if (wd === 'Sat') return { phase: 'closed', label: '已收盤', live: false, tradeDate: addDaysIso(p.date, -1) };
+    if (wd === 'Sun' && m < 21 * 60) return { phase: 'closed', label: '已收盤', live: false, tradeDate: addDaysIso(p.date, -2) };
+    if (wd === 'Fri' && m >= 20 * 60) return { phase: 'closed', label: '已收盤', live: false, tradeDate: p.date };
+    if (m >= 20 * 60 && m < 21 * 60) return { phase: 'pause', label: '休市維護', live: false, tradeDate: p.date };
+    if (m >= 21 * 60) return { phase: 'overnight', label: '夜盤交易', live: true, tradeDate: addDaysIso(p.date, 1) };
+    if (m < 4 * 60) return { phase: 'overnight', label: '夜盤交易', live: true, tradeDate: p.date };
+    if (m < 9 * 60 + 30) return { phase: 'pre', label: '盤前交易', live: true, tradeDate: p.date };
+    if (m < 16 * 60) return { phase: 'regular', label: '交易中', live: true, tradeDate: p.date };
+    return { phase: 'post', label: '盤後交易', live: true, tradeDate: p.date };
+  }
+  const isUs235 = (qOrKey) => {
+    const key = typeof qOrKey === 'string' ? qOrKey : qOrKey?.key;
+    return Boolean((typeof qOrKey === 'object' && qOrKey?.group === 'us') || (key && US_235_KEYS.has(key)));
+  };
+  const quoteTradeDate = (q, ms, tz) => (isUs235(q) ? us235Session(ms).tradeDate : tzParts(ms, tz).date);
+
   // ---------------- 市場狀態 ----------------
   function futSessionOpen(key, now = Date.now()) {
     const p = tzParts(now, 'Asia/Taipei');
@@ -228,6 +253,17 @@
     if (q.stale) return { text: '延遲', cls: 'stale' };
     const now = Date.now();
     if (q.group === 'fut') return futSessionOpen(q.key, now) ? { text: '交易中', cls: 'live' } : { text: '收盤', cls: '' };
+    if (isUs235(q)) {
+      const s = us235Session(now);
+      const sessStartDate = q.session?.start ? tzParts(q.session.start, 'America/New_York').date : null;
+      const qTradeDate = isNum(q.time) && q.time > 0 ? us235Session(q.time).tradeDate : null;
+      const isHoliday = s.live && (
+        (q.marketStatus === 'Market Closed' && qTradeDate !== s.tradeDate)
+        || (sessStartDate && sessStartDate > s.tradeDate && qTradeDate !== s.tradeDate)
+      );
+      if (isHoliday) return { text: '已收盤', cls: '' };
+      return { text: s.label, cls: s.live ? 'live' : '' };
+    }
     if (q.session && now >= q.session.start && now < q.session.end) {
       if (q.time && q.time < q.session.start) return { text: '盤前', cls: '' };
       return { text: '交易中', cls: 'live' };
@@ -289,8 +325,8 @@
     }
     const tz = nq.tz || old.tz || META[nq.key]?.tz || 'UTC';
     const isSessionSwitched = Boolean(nq.sessionDate && old.sessionDate && nq.sessionDate !== old.sessionDate);
-    const nqDay = isNum(nq.time) && nq.time > 0 ? tzParts(nq.time, tz).date : null;
-    const oldDay = isNum(old.time) && old.time > 0 ? tzParts(old.time, tz).date : null;
+    const nqDay = isNum(nq.time) && nq.time > 0 ? quoteTradeDate(nq, nq.time, tz) : null;
+    const oldDay = isNum(old.time) && old.time > 0 ? quoteTradeDate(old, old.time, tz) : null;
 
     if (!fromCache && isTwAuthSource(old.source) && nq.source?.includes('Yahoo') && nqDay && oldDay && nqDay <= oldDay) {
       return false;
@@ -320,12 +356,18 @@
     const merged = { ...old, ...nq };
     const dayAdvanced = Boolean(nqDay && oldDay && nqDay > oldDay);
     if (dayAdvanced) {
-      if (!isNum(nq.open)) merged.open = nq.intraday?.[0]?.[1] ?? null;
+      if (!isNum(nq.open)) merged.open = nq.intraday?.[0]?.[1] ?? (isUs235(nq) && isNum(nq.price) ? nq.price : null);
+      if (isUs235(nq) && !isNum(nq.high) && isNum(nq.price)) merged.high = nq.price;
+      if (isUs235(nq) && !isNum(nq.low) && isNum(nq.price)) merged.low = nq.price;
       if (!isNum(nq.turnoverYi)) delete merged.turnoverYi;
     } else if (nqDay && oldDay && nqDay === oldDay) {
       if (!isNum(merged.open) && isNum(old.open)) merged.open = old.open;
       if (!isNum(merged.high) && isNum(old.high)) merged.high = old.high;
       if (!isNum(merged.low) && isNum(old.low)) merged.low = old.low;
+      if (isUs235(nq) && isNum(nq.price)) {
+        if (isNum(merged.high)) merged.high = Math.max(merged.high, nq.price);
+        if (isNum(merged.low)) merged.low = Math.min(merged.low, nq.price);
+      }
       if ((nq.key === '2330' || nq.key === '0050') && isNum(old.volume) && isNum(nq.volume)) {
         merged.volume = Math.max(old.volume, nq.volume);
       }
@@ -337,7 +379,7 @@
       const map = new Map([...old.intraday, ...nq.intraday].map((p) => [p[0], p]));
       merged.intraday = [...map.values()].sort((a, b) => a[0] - b[0]).slice(-800);
     } else if (nq.intraday?.length && old.intraday?.length && !dayAdvanced) {
-      const sameDayOld = nqDay ? old.intraday.filter((p) => Array.isArray(p) && p[1] != null && tzParts(p[0], tz).date === nqDay) : old.intraday;
+      const sameDayOld = nqDay ? old.intraday.filter((p) => Array.isArray(p) && p[1] != null && quoteTradeDate(old, p[0], tz) === nqDay) : old.intraday;
       const map = new Map([...sameDayOld, ...nq.intraday].map((p) => [p[0], p]));
       merged.intraday = [...map.values()].sort((a, b) => a[0] - b[0]);
     } else if (!nq.intraday || !nq.intraday.length) {
@@ -466,19 +508,77 @@
     const m = resp.meta || {};
     const ts = resp.timestamp || [];
     const cl = resp.indicators?.quote?.[0]?.close || [];
-    const intraday = [];
+    let intraday = [];
     for (let i = 0; i < ts.length; i++) if (cl[i] != null && cl[i] > 0) intraday.push([ts[i] * 1000, cl[i]]);
-    const prevClose = isNum(m.previousClose) ? m.previousClose : m.chartPreviousClose;
+    const regTimeMs = (m.regularMarketTime || 0) * 1000;
+    let prevClose = isNum(m.previousClose) ? m.previousClose : m.chartPreviousClose;
     if (!isNum(m.regularMarketPrice) || m.regularMarketPrice <= 0 || !isNum(prevClose) || prevClose <= 0) return null;
+
+    let price = m.regularMarketPrice;
+    let time = regTimeMs;
+    const session = m.currentTradingPeriod?.regular
+      ? { start: m.currentTradingPeriod.regular.start * 1000, end: m.currentTradingPeriod.regular.end * 1000 }
+      : null;
+
+    if (isUs235(key)) {
+      const old = state.quotes[key];
+      const usSess = us235Session(Date.now());
+      const regDate = regTimeMs ? tzParts(regTimeMs, 'America/New_York').date : null;
+      const sessStartDate = session?.start ? tzParts(session.start, 'America/New_York').date : null;
+      const oldTradeDate = old?.time ? us235Session(old.time).tradeDate : null;
+      const isHoliday = usSess.live && (
+        (old?.marketStatus === 'Market Closed' && oldTradeDate !== usSess.tradeDate)
+        || (sessStartDate && sessStartDate > usSess.tradeDate && oldTradeDate !== usSess.tradeDate)
+      );
+      const activeTradeDate = isHoliday ? (regDate || usSess.tradeDate) : usSess.tradeDate;
+      const isExtendedPreOpen = !isHoliday && Boolean(regDate && activeTradeDate > regDate);
+      const fullPrice = isNum(m.fulldayPrice) && m.fulldayPrice > 0 ? m.fulldayPrice : null;
+
+      if (isExtendedPreOpen) {
+        prevClose = m.regularMarketPrice;
+      }
+      if (usSess.phase !== 'regular' && !isHoliday && fullPrice) {
+        price = fullPrice;
+        if (usSess.live) {
+          if (old && oldTradeDate === activeTradeDate && isNum(old.price) && fullPrice !== old.price) {
+            time = Math.max(regTimeMs, old.time || 0, Date.now());
+          } else if (old && oldTradeDate === activeTradeDate && old.time) {
+            time = Math.max(regTimeMs, old.time);
+          } else if (isExtendedPreOpen && fullPrice !== m.regularMarketPrice) {
+            time = Date.now();
+          }
+        }
+      }
+
+      intraday = intraday.filter((p) => us235Session(p[0]).tradeDate === activeTradeDate);
+      const q = {
+        key,
+        group: 'us',
+        price,
+        prevClose,
+        time,
+        tradeDate: activeTradeDate,
+        intraday,
+        source: 'Yahoo Finance（即時）',
+      };
+      if (session) q.session = session;
+      if (!isExtendedPreOpen) {
+        if (isNum(m.regularMarketDayHigh) && m.regularMarketDayHigh > 0) q.high = Math.max(m.regularMarketDayHigh, price);
+        if (isNum(m.regularMarketDayLow) && m.regularMarketDayLow > 0) q.low = Math.min(m.regularMarketDayLow, price);
+        if (isNum(m.regularMarketVolume)) q.volume = m.regularMarketVolume;
+      }
+      return q;
+    }
+
     const q = {
       key,
-      price: m.regularMarketPrice,
+      price,
       prevClose,
-      time: (m.regularMarketTime || 0) * 1000,
+      time,
       intraday,
       source: 'Yahoo Finance（即時）',
     };
-    if (m.currentTradingPeriod?.regular) q.session = { start: m.currentTradingPeriod.regular.start * 1000, end: m.currentTradingPeriod.regular.end * 1000 };
+    if (session) q.session = session;
     if (isNum(m.regularMarketDayHigh) && m.regularMarketDayHigh > 0) q.high = m.regularMarketDayHigh;
     if (isNum(m.regularMarketDayLow) && m.regularMarketDayLow > 0) q.low = m.regularMarketDayLow;
     if (isNum(m.regularMarketVolume)) q.volume = m.regularMarketVolume;
@@ -486,11 +586,19 @@
   }
 
   async function loadYahooLive() {
-    const syms = Object.values(META).filter((m) => m.y).map((m) => m.y).join(',');
-    const url = `https://query1.finance.yahoo.com/v7/finance/spark?symbols=${encodeURIComponent(syms)}&range=1d&interval=1m&_=${Math.floor(Date.now() / 15000)}`;
-    const j = await viaProxy(url, {}, (x) => Array.isArray(x?.spark?.result));
+    const allSyms = Object.values(META).filter((m) => m.y);
+    const stdSyms = allSyms.filter((m) => !isUs235(Y2KEY[m.y])).map((m) => m.y).join(',');
+    const usSyms = allSyms.filter((m) => isUs235(Y2KEY[m.y])).map((m) => m.y).join(',');
+    const bust = Math.floor(Date.now() / 15000);
+    const reqs = [];
+    if (stdSyms) reqs.push(viaProxy(`https://query1.finance.yahoo.com/v7/finance/spark?symbols=${encodeURIComponent(stdSyms)}&range=1d&interval=1m&includePrePost=false&_=${bust}`, {}, (x) => Array.isArray(x?.spark?.result)));
+    if (usSyms) reqs.push(viaProxy(`https://query1.finance.yahoo.com/v7/finance/spark?symbols=${encodeURIComponent(usSyms)}&range=1d&interval=1m&includePrePost=true&_=${bust}`, {}, (x) => Array.isArray(x?.spark?.result)));
+    const settled = await Promise.allSettled(reqs);
+    const sparkRows = settled.flatMap((s) => (s.status === 'fulfilled' ? s.value.spark.result : []));
+    if (!sparkRows.length) throw new Error('yahoo live empty');
+
     let changed = false;
-    for (const r of j.spark.result) {
+    for (const r of sparkRows) {
       const key = Y2KEY[r.symbol];
       const resp = r.response?.[0];
       if (!key || !resp) continue;
@@ -498,7 +606,7 @@
       if (!q) continue;
       const old = state.quotes[key];
       const tz = old?.tz || META[key]?.tz || 'UTC';
-      const nqDay = q.time ? tzParts(q.time, tz).date : null;
+      const nqDay = q.time ? quoteTradeDate(q, q.time, tz) : null;
       if (isTwAuthSource(old?.source) && old?.time && nqDay && nqDay <= tzParts(old.time, 'Asia/Taipei').date) {
         continue;
       }
@@ -823,7 +931,7 @@
     }
     const rows = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
     if (!rows.length || !okVal(q.price) || !q.time) return rows;
-    const today = tzParts(q.time, tz).date;
+    const today = quoteTradeDate(q, q.time, tz);
     const last = rows[rows.length - 1];
     if (last.date === today) {
       last.c = q.price;
