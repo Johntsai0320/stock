@@ -40,6 +40,17 @@
     USDTWD: { name: '美元/台幣', symbol: 'TWD=X', y: 'TWD=X', tz: 'Europe/London' },
   };
   const US_235_KEYS = new Set(['TSM', 'VT', 'QQQM']);
+  const INDEX_PROXY_DEFS = {
+    DJI: { fut: 'YM=F', futLabel: '小道瓊期', etf: 'DIA', etfLabel: 'DIA' },
+    GSPC: { fut: 'ES=F', futLabel: '小S&P期', etf: 'SPY', etfLabel: 'SPY' },
+    IXIC: { fut: 'NQ=F', futLabel: '小那期', etf: 'QQQ', etfLabel: 'QQQ' },
+    SOX: { etf: 'SOXX', etfLabel: 'SOXX' },
+  };
+  const PROXY_SYM_MAP = {};
+  for (const [idxKey, def] of Object.entries(INDEX_PROXY_DEFS)) {
+    if (def.fut) PROXY_SYM_MAP[def.fut] = { idxKey, kind: 'fut', label: def.futLabel };
+    if (def.etf) PROXY_SYM_MAP[def.etf] = { idxKey, kind: 'etf', label: def.etfLabel };
+  }
   const Y2KEY = Object.fromEntries(Object.entries(META).filter(([, m]) => m.y).map(([k, m]) => [m.y, k]));
   // Yahoo 有時回傳 USDTWD=X
   Y2KEY['USDTWD=X'] = 'USDTWD';
@@ -337,6 +348,18 @@
     if (!newer && !fromCache) {
       let touched = false;
       if (nq.daily?.length > (old.daily?.length || 0)) { old.daily = nq.daily; touched = true; }
+      if (nq.proxies) {
+        const nextPx = { ...(old.proxies || {}) };
+        for (const kind of ['fut', 'etf']) {
+          const np = nq.proxies[kind];
+          const op = nextPx[kind];
+          if (np && isNum(np.price) && (!op || (np.time || 0) >= (op.time || 0))) {
+            nextPx[kind] = np;
+            touched = true;
+          }
+        }
+        old.proxies = nextPx;
+      }
       if (nqDay && oldDay && nqDay === oldDay) {
         if (isNum(nq.open) && !isNum(old.open)) { old.open = nq.open; touched = true; }
         if (isNum(nq.turnoverYi) && !isNum(old.turnoverYi)) { old.turnoverYi = nq.turnoverYi; touched = true; }
@@ -354,6 +377,15 @@
     }
 
     const merged = { ...old, ...nq };
+    if (old.proxies || nq.proxies) {
+      const nextPx = { ...(old.proxies || {}) };
+      for (const kind of ['fut', 'etf']) {
+        const np = nq.proxies?.[kind];
+        const op = nextPx[kind];
+        if (np && isNum(np.price) && (!op || (np.time || 0) >= (op.time || 0))) nextPx[kind] = np;
+      }
+      merged.proxies = nextPx;
+    }
     const dayAdvanced = Boolean(nqDay && oldDay && nqDay > oldDay);
     if (dayAdvanced) {
       if (!isNum(nq.open)) merged.open = nq.intraday?.[0]?.[1] ?? (isUs235(nq) && isNum(nq.price) ? nq.price : null);
@@ -587,8 +619,10 @@
 
   async function loadYahooLive() {
     const allSyms = Object.values(META).filter((m) => m.y);
-    const stdSyms = allSyms.filter((m) => !isUs235(Y2KEY[m.y])).map((m) => m.y).join(',');
-    const usSyms = allSyms.filter((m) => isUs235(Y2KEY[m.y])).map((m) => m.y).join(',');
+    const futProxySyms = Object.values(INDEX_PROXY_DEFS).filter((d) => d.fut).map((d) => d.fut);
+    const etfProxySyms = Object.values(INDEX_PROXY_DEFS).filter((d) => d.etf).map((d) => d.etf);
+    const stdSyms = [...allSyms.filter((m) => !isUs235(Y2KEY[m.y])).map((m) => m.y), ...futProxySyms].join(',');
+    const usSyms = [...allSyms.filter((m) => isUs235(Y2KEY[m.y])).map((m) => m.y), ...etfProxySyms].join(',');
     const bust = Math.floor(Date.now() / 15000);
     const reqs = [];
     if (stdSyms) reqs.push(viaProxy(`https://query1.finance.yahoo.com/v7/finance/spark?symbols=${encodeURIComponent(stdSyms)}&range=1d&interval=1m&includePrePost=false&_=${bust}`, {}, (x) => Array.isArray(x?.spark?.result)));
@@ -598,10 +632,55 @@
     if (!sparkRows.length) throw new Error('yahoo live empty');
 
     let changed = false;
+    const usSess = us235Session(Date.now());
     for (const r of sparkRows) {
-      const key = Y2KEY[r.symbol];
       const resp = r.response?.[0];
-      if (!key || !resp) continue;
+      if (!resp) continue;
+
+      const pxMeta = PROXY_SYM_MAP[r.symbol];
+      if (pxMeta) {
+        const parent = state.quotes[pxMeta.idxKey];
+        if (!parent) continue;
+        const m = resp.meta || {};
+        const regPrice = posNum(m.regularMarketPrice);
+        const regTimeMs = (m.regularMarketTime || 0) * 1000;
+        let price = regPrice;
+        let prevClose = posNum(m.previousClose) ?? posNum(m.chartPreviousClose);
+        let time = regTimeMs;
+
+        if (pxMeta.kind === 'etf') {
+          const fullPrice = posNum(m.fulldayPrice);
+          const sessStartDate = m.currentTradingPeriod?.regular?.start ? tzParts(m.currentTradingPeriod.regular.start * 1000, 'America/New_York').date : null;
+          const tsmOld = state.quotes.TSM;
+          const tsmDate = tsmOld?.time ? us235Session(tsmOld.time).tradeDate : null;
+          const isHoliday = usSess.live && ((tsmOld?.marketStatus === 'Market Closed' && tsmDate !== usSess.tradeDate) || (sessStartDate && sessStartDate > usSess.tradeDate && tsmDate !== usSess.tradeDate));
+          if (usSess.phase !== 'regular' && !isHoliday) {
+            if (regPrice != null) prevClose = regPrice;
+            if (fullPrice != null) {
+              price = fullPrice;
+              const oldPx = parent.proxies?.etf;
+              if (usSess.live && fullPrice !== regPrice) {
+                time = (oldPx && isNum(oldPx.price) && fullPrice !== oldPx.price)
+                  ? Math.max(regTimeMs, oldPx.time || 0, Date.now())
+                  : Math.max(regTimeMs, oldPx?.time || Date.now());
+              }
+            }
+          }
+        }
+        if (price != null && prevClose != null) {
+          const oldPx = parent.proxies?.[pxMeta.kind];
+          if (!oldPx || time >= (oldPx.time || 0)) {
+            if (!oldPx || oldPx.price !== price || oldPx.prevClose !== prevClose || time !== oldPx.time) {
+              parent.proxies = { ...(parent.proxies || {}), [pxMeta.kind]: { sym: r.symbol, label: pxMeta.label, price, prevClose, time } };
+              changed = true;
+            }
+          }
+        }
+        continue;
+      }
+
+      const key = Y2KEY[r.symbol];
+      if (!key) continue;
       const q = parseYahooMeta(key, resp);
       if (!q) continue;
       const old = state.quotes[key];
@@ -728,6 +807,31 @@
     return '';
   }
 
+  function extStripHTML(key, q) {
+    const def = INDEX_PROXY_DEFS[key];
+    const px = q && q.proxies;
+    if (!def || !px || (!px.fut && !px.etf)) return '';
+    const items = [];
+    const addItem = (kind, p, label) => {
+      if (!p || !posNum(p.price)) return;
+      const d = p.sym === 'ES=F' || kind === 'etf' ? 2 : 0;
+      const base = posNum(p.prevClose) ? p.prevClose : p.price;
+      const pct = base > 0 ? ((p.price - base) / base) * 100 : 0;
+      const dir = pct > 0.005 ? 'up' : pct < -0.005 ? 'down' : 'flat';
+      items.push(`<span class="ext-item"><span>${label}</span><b class="num">${fmt(p.price, d)}</b><em class="num ${dir}">${signed(pct, 2)}%</em></span>`);
+    };
+    if (px.fut && def.futLabel) addItem('fut', px.fut, def.futLabel);
+    if (px.etf && def.etfLabel) addItem('etf', px.etf, def.etfLabel);
+    if (!items.length) return '';
+    const etfSess = px.etf ? (px.etf.session || (isNum(px.etf.time) ? us235Session(px.etf.time) : '')) : '';
+    const tag = etfSess === 'night' ? '夜盤交易'
+      : etfSess === 'pre' ? '盤前交易'
+      : etfSess === 'post' ? '盤後交易'
+      : etfSess === 'regular' ? '即時參照'
+      : '盤外動向';
+    return `<div class="card-ext"><span class="ext-tag">${tag}</span>${items.join('')}</div>`;
+  }
+
   function cardHTML(key) {
     const q = state.quotes[key];
     const meta = META[key];
@@ -767,6 +871,7 @@
         <div class="chg ${dir}"><span>${arrow(dir)} ${signed(chg, d)}</span><span class="pct">${signed(pct, 2)}%</span></div></div>
       ${sparkSVG(q, dir)}
       ${zoneLegendHTML(key, q.price)}
+      ${extStripHTML(key, q)}
       ${metaRow}`;
   }
 
@@ -1679,6 +1784,20 @@
         ['均線型態', diag?.pattern?.label || '—'],
         ['狀態', marketStatus(q).text],
       ];
+      if (q.proxies && INDEX_PROXY_DEFS[key]) {
+        const def = INDEX_PROXY_DEFS[key];
+        const fmtProxy = (kind, p) => {
+          if (!p || !posNum(p.price)) return null;
+          const dP = p.sym === 'ES=F' || kind === 'etf' ? 2 : 0;
+          const base = posNum(p.prevClose) ? p.prevClose : p.price;
+          const pct = base > 0 ? ((p.price - base) / base) * 100 : 0;
+          return `${fmt(p.price, dP)} (${signed(pct, 2)}%)`;
+        };
+        const futVal = def.futLabel ? fmtProxy('fut', q.proxies.fut) : null;
+        const etfVal = def.etfLabel ? fmtProxy('etf', q.proxies.etf) : null;
+        if (futVal) stats.push([`期指參考 (${def.futLabel})`, futVal]);
+        if (etfVal) stats.push([`ETF 23/5 (${def.etfLabel})`, etfVal]);
+      }
     }
     $('#sheet-stats').innerHTML = stats.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join('') +
       (key === 'FGI' || key === 'VIX' || key === 'VIXTWN' ? `<div class="sheet-zone-wrap">${zoneLegendHTML(key, q.price)}</div>` : '');

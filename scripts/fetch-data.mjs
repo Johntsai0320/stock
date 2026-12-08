@@ -168,6 +168,113 @@ async function fetchNasdaqUs235(def) {
   };
 }
 
+// ---------- 美股四大指數盤外代理（期指 YM=F/ES=F/NQ=F ＋ 23/5 ETF DIA/SPY/QQQ/SOXX）----------
+const INDEX_PROXY_DEFS = {
+  DJI: { fut: { sym: 'YM=F', label: '小道瓊期' }, etf: { sym: 'DIA', label: 'DIA' } },
+  GSPC: { fut: { sym: 'ES=F', label: '小S&P期' }, etf: { sym: 'SPY', label: 'SPY' } },
+  IXIC: { fut: { sym: 'NQ=F', label: '小那期' }, etf: { sym: 'QQQ', label: 'QQQ' } },
+  SOX: { etf: { sym: 'SOXX', label: 'SOXX' } },
+};
+
+async function fetchIndexProxies() {
+  const futSyms = Object.values(INDEX_PROXY_DEFS).filter((d) => d.fut).map((d) => d.fut.sym);
+  const etfSyms = Object.values(INDEX_PROXY_DEFS).filter((d) => d.etf).map((d) => d.etf.sym);
+  const hdrs = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    Accept: 'application/json',
+  };
+  const nqHdrs = { Referer: 'https://www.nasdaq.com/', Origin: 'https://www.nasdaq.com', Accept: 'application/json' };
+  const [futSparkRes, etfSparkRes, ...nqInfos] = await Promise.allSettled([
+    fetchJSON(`https://query1.finance.yahoo.com/v7/finance/spark?symbols=${encodeURIComponent(futSyms.join(','))}&range=1d&interval=1m&includePrePost=false`, { headers: hdrs }, 2),
+    fetchJSON(`https://query1.finance.yahoo.com/v7/finance/spark?symbols=${encodeURIComponent(etfSyms.join(','))}&range=1d&interval=1m&includePrePost=true`, { headers: hdrs }, 2),
+    ...etfSyms.map((s) => fetchJSON(`https://api.nasdaq.com/api/quote/${encodeURIComponent(s)}/info?assetclass=etf`, { headers: nqHdrs }, 2)),
+  ]);
+
+  const metaBySym = new Map();
+  for (const res of [futSparkRes, etfSparkRes]) {
+    if (res.status !== 'fulfilled') continue;
+    for (const r of res.value?.spark?.result || []) {
+      const m = r.response?.[0]?.meta;
+      if (r.symbol && m) metaBySym.set(r.symbol, m);
+    }
+  }
+  const nqBySym = new Map();
+  etfSyms.forEach((s, i) => {
+    const res = nqInfos[i];
+    if (res?.status === 'fulfilled' && res.value?.data?.primaryData) {
+      const d = res.value.data;
+      const p = moneyNum(d.primaryData.lastSalePrice);
+      const t = parseNasdaqEtTime(d.primaryData.lastTradeTimestamp);
+      if (p != null) nqBySym.set(s, { price: p, time: t, marketStatus: d.marketStatus || null });
+    }
+  });
+
+  const usSess = us235Session(Date.now());
+  const out = {};
+  for (const [idxKey, def] of Object.entries(INDEX_PROXY_DEFS)) {
+    const entry = {};
+    if (def.fut) {
+      const m = metaBySym.get(def.fut.sym);
+      const price = posNum(m?.regularMarketPrice);
+      const prevClose = posNum(m?.previousClose) ?? posNum(m?.chartPreviousClose);
+      if (price != null && prevClose != null) {
+        entry.fut = {
+          sym: def.fut.sym,
+          label: def.fut.label,
+          price,
+          prevClose,
+          time: (m.regularMarketTime || 0) * 1000,
+        };
+      }
+    }
+    if (def.etf) {
+      const m = metaBySym.get(def.etf.sym);
+      const nq = nqBySym.get(def.etf.sym);
+      const regPrice = posNum(m?.regularMarketPrice);
+      const fullPrice = posNum(m?.fulldayPrice);
+      const regTimeMs = (m?.regularMarketTime || 0) * 1000;
+      const regDate = regTimeMs ? dateInTz(regTimeMs, 'America/New_York') : null;
+      const sessStartDate = m?.currentTradingPeriod?.regular?.start ? dateInTz(m.currentTradingPeriod.regular.start * 1000, 'America/New_York') : null;
+      const nqDate = nq?.time ? usTradeDate(nq.time) : null;
+      const isHoliday = usSess.live && (
+        nq?.marketStatus === 'Market Closed'
+        || (sessStartDate && sessStartDate > usSess.tradeDate && nqDate !== usSess.tradeDate)
+      );
+
+      let price = regPrice;
+      let prevClose = posNum(m?.previousClose) ?? posNum(m?.chartPreviousClose);
+      let time = regTimeMs;
+
+      if (usSess.phase !== 'regular' && !isHoliday) {
+        if (regPrice != null) prevClose = regPrice;
+        if (nq?.price != null) {
+          price = nq.price;
+          time = nq.time || Date.now();
+        } else if (fullPrice != null) {
+          price = fullPrice;
+          if (usSess.live && fullPrice !== regPrice) time = Date.now();
+        }
+      } else if (usSess.phase === 'regular' && !isHoliday && nq?.price != null && nq.time && nq.time > regTimeMs) {
+        price = nq.price;
+        time = nq.time;
+      }
+
+      if (price != null && prevClose != null) {
+        entry.etf = {
+          sym: def.etf.sym,
+          label: def.etf.label,
+          price,
+          prevClose,
+          regDate,
+          time,
+        };
+      }
+    }
+    if (entry.fut || entry.etf) out[idxKey] = entry;
+  }
+  return out;
+}
+
 // ---------- Yahoo ----------
 async function yahooChart(symbol, range, interval, includePrePost = false) {
   const hosts = ['query1', 'query2'];
@@ -1562,9 +1669,15 @@ async function main() {
   const quotes = {};
   const errors = [];
 
-  const results = await Promise.allSettled(
-    SYMBOLS.map((def) => fetchYahoo(def, prev?.version === SCHEMA_VERSION ? prev.quotes?.[def.key] : null))
-  );
+  const [results, indexProxiesRes] = await Promise.all([
+    Promise.allSettled(
+      SYMBOLS.map((def) => fetchYahoo(def, prev?.version === SCHEMA_VERSION ? prev.quotes?.[def.key] : null))
+    ),
+    fetchIndexProxies().catch((e) => {
+      errors.push(`IndexProxies: ${e.message}`);
+      return {};
+    }),
+  ]);
   results.forEach((r, i) => {
     if (r.status === 'fulfilled') quotes[SYMBOLS[i].key] = r.value;
     else {
@@ -1574,6 +1687,14 @@ async function main() {
       if (old) quotes[SYMBOLS[i].key] = { ...old, stale: true };
     }
   });
+  for (const idxKey of Object.keys(INDEX_PROXY_DEFS)) {
+    if (!quotes[idxKey]) continue;
+    const oldPx = prev?.version === SCHEMA_VERSION ? prev.quotes?.[idxKey]?.proxies : null;
+    const newPx = indexProxiesRes?.[idxKey];
+    if (newPx || oldPx) {
+      quotes[idxKey].proxies = { ...(oldPx || {}), ...(newPx || {}) };
+    }
+  }
 
   // 櫃買指數兩年日 K + 最新官方開高低收（FinMind + 櫃買中心 OpenAPI）
   let tpexInfo = { bars: [], latest: null, turnoverByDate: new Map() };
