@@ -1235,10 +1235,18 @@ async function fetchTaifexForeignOi() {
     }
   }
 
-  const dates = [...byDate.keys()]
+  const hasValidFutOi = (dObj) => {
+    if (!dObj?.foreign) return false;
+    return [dObj.foreign, dObj.trust, dObj.dealer]
+      .filter(Boolean)
+      .some((r) => (r.longOI || 0) > 0 || (r.shortOI || 0) > 0);
+  };
+  const allDates = [...byDate.keys()]
     .filter((d) => byDate.get(d)?.foreign)
     .sort();
-  if (!dates.length) throw new Error('TAIFEX Foreign OI: no data');
+  const dates = allDates.filter((d) => hasValidFutOi(byDate.get(d)));
+  if (!dates.length) throw new Error('TAIFEX Foreign OI: no valid OI data');
+  const pendingOi = Boolean(allDates.length && allDates[allDates.length - 1] > dates[dates.length - 1]);
 
   const kToYi = (k) => (k != null ? +(k / 1e5).toFixed(2) : null);
   const buildDayRecord = (date, cur, prevD) => {
@@ -1332,6 +1340,7 @@ async function fetchTaifexForeignOi() {
     rows: latestRec.rows,
     history,
     date: latestRec.date,
+    stale: pendingOi,
     time: Date.now(),
     tz: 'Asia/Taipei',
     source: sourceLabel,
@@ -1435,10 +1444,21 @@ async function fetchTaifexOptionOi() {
     }
   }
 
-  const dates = [...byDate.keys()]
+  const hasValidOptOi = (dObj) => {
+    if (!dObj?.foreign?.call || !dObj?.foreign?.put) return false;
+    const parts = [];
+    for (const rk of ['foreign', 'trust', 'dealer']) {
+      if (dObj[rk]?.call) parts.push(dObj[rk].call);
+      if (dObj[rk]?.put) parts.push(dObj[rk].put);
+    }
+    return parts.some((p) => (p.longOI || 0) > 0 || (p.shortOI || 0) > 0);
+  };
+  const allDates = [...byDate.keys()]
     .filter((d) => byDate.get(d)?.foreign?.call && byDate.get(d)?.foreign?.put)
     .sort();
-  if (!dates.length) throw new Error('TAIFEX Option OI: no data');
+  const dates = allDates.filter((d) => hasValidOptOi(byDate.get(d)));
+  if (!dates.length) throw new Error('TAIFEX Option OI: no valid OI data');
+  const pendingOi = Boolean(allDates.length && allDates[allDates.length - 1] > dates[dates.length - 1]);
 
   const kToYi = (k) => (k != null ? +(k / 1e5).toFixed(2) : null);
   // 依期交所口徑：看多 = 買權買方 + 賣權賣方；看空 = 買權賣方 + 賣權買方；多空淨額 = 買權淨額 - 賣權淨額
@@ -1595,6 +1615,7 @@ async function fetchTaifexOptionOi() {
     rows: latestRec.rows,
     history,
     date: latestRec.date,
+    stale: pendingOi,
     time: Date.now(),
     tz: 'Asia/Taipei',
     source: sourceLabel,

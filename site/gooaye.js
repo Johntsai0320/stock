@@ -367,11 +367,100 @@
     },
   };
 
+  function isZeroFutOiRec(r) {
+    if (!r) return false;
+    if ((r.longOI || 0) !== 0 || (r.shortOI || 0) !== 0) return false;
+    const f = typeof r.foreign === 'number' ? r.foreign : (typeof r.net === 'number' ? r.net : r.price);
+    if ((f || 0) !== 0) return false;
+    if (Array.isArray(r.rows) && r.rows.length) {
+      return r.rows.every((row) => (row.longOI || 0) === 0 && (row.shortOI || 0) === 0 && (row.netOI || 0) === 0);
+    }
+    return true;
+  }
+
+  function sanitizeFutOi(futOi) {
+    if (!futOi) return futOi;
+    const rawHist = Array.isArray(futOi.history) ? futOi.history : [];
+    const cleanHist = rawHist.filter((h) => !isZeroFutOiRec(h));
+    if (!isZeroFutOiRec(futOi) && cleanHist.length === rawHist.length) return futOi;
+    if (!cleanHist.length) return isZeroFutOiRec(futOi) ? null : futOi;
+    const latest = cleanHist[cleanHist.length - 1];
+    const prev = cleanHist.length >= 2 ? cleanHist[cleanHist.length - 2] : null;
+    const fNet = typeof latest.foreign === 'number' ? latest.foreign : latest.net;
+    const pNet = prev ? (typeof prev.foreign === 'number' ? prev.foreign : prev.net) : fNet;
+    const fChg = typeof latest.foreignChg === 'number' ? latest.foreignChg : (latest.chg ?? 0);
+    return {
+      ...futOi,
+      price: fNet,
+      prevClose: pNet,
+      chg: fChg,
+      longOI: latest.longOI,
+      shortOI: latest.shortOI,
+      trustNetOI: latest.trust,
+      trustChg: latest.trustChg,
+      dealerNetOI: latest.dealer,
+      dealerChg: latest.dealerChg,
+      totalNetOI: latest.total,
+      totalChg: latest.totalChg,
+      rows: Array.isArray(latest.rows) ? latest.rows : [],
+      history: cleanHist,
+      date: latest.date,
+      stale: true,
+    };
+  }
+
+  function isZeroOptOiRec(r) {
+    if (!r) return false;
+    if ((r.bullOI || 0) !== 0 || (r.bearOI || 0) !== 0) return false;
+    const f = typeof r.foreign === 'number' ? r.foreign : (typeof r.net === 'number' ? r.net : r.price);
+    if ((f || 0) !== 0) return false;
+    if (Array.isArray(r.rows) && r.rows.length) {
+      return r.rows.every((row) => (row.bullOI || 0) === 0 && (row.bearOI || 0) === 0 && (row.netOI || 0) === 0);
+    }
+    return true;
+  }
+
+  function sanitizeOptOi(optOi) {
+    if (!optOi) return optOi;
+    const rawHist = Array.isArray(optOi.history) ? optOi.history : [];
+    const cleanHist = rawHist.filter((h) => !isZeroOptOiRec(h));
+    if (!isZeroOptOiRec(optOi) && cleanHist.length === rawHist.length) return optOi;
+    if (!cleanHist.length) return isZeroOptOiRec(optOi) ? null : optOi;
+    const latest = cleanHist[cleanHist.length - 1];
+    const prev = cleanHist.length >= 2 ? cleanHist[cleanHist.length - 2] : null;
+    const fNet = typeof latest.foreign === 'number' ? latest.foreign : latest.net;
+    const pNet = prev ? (typeof prev.foreign === 'number' ? prev.foreign : prev.net) : fNet;
+    const fChg = typeof latest.foreignChg === 'number' ? latest.foreignChg : (latest.chg ?? 0);
+    return {
+      ...optOi,
+      price: fNet,
+      prevClose: pNet,
+      chg: fChg,
+      bullOI: latest.bullOI,
+      bearOI: latest.bearOI,
+      callNetOI: latest.callNetOI,
+      putNetOI: latest.putNetOI,
+      foreignAmtYi: latest.foreignAmtYi,
+      callAmtYi: latest.callAmtYi,
+      putAmtYi: latest.putAmtYi,
+      trustNetOI: latest.trust,
+      trustChg: latest.trustChg,
+      dealerNetOI: latest.dealer,
+      dealerChg: latest.dealerChg,
+      totalNetOI: latest.total,
+      totalChg: latest.totalChg,
+      rows: Array.isArray(latest.rows) ? latest.rows : [],
+      history: cleanHist,
+      date: latest.date,
+      stale: true,
+    };
+  }
+
   function analyzeChips(quotes, tw) {
     const margin = quotes.MARGIN;
     const inst = quotes.INST;
-    const futOi = quotes.FUT_OI;
-    const optOi = quotes.OPT_OI;
+    const futOi = sanitizeFutOi(quotes.FUT_OI);
+    const optOi = sanitizeOptOi(quotes.OPT_OI);
     const twiiQ = quotes.TWII;
     const twDayDown = twiiQ && typeof twiiQ.price === 'number' && typeof twiiQ.prevClose === 'number'
       ? twiiQ.price < twiiQ.prevClose
@@ -484,8 +573,8 @@
     if (!wrap) return;
     const margin = quotes.MARGIN;
     const inst = quotes.INST;
-    const futOi = quotes.FUT_OI;
-    const optOi = quotes.OPT_OI;
+    const futOi = sanitizeFutOi(quotes.FUT_OI);
+    const optOi = sanitizeOptOi(quotes.OPT_OI);
     const tw = calcIndexMetrics(quotes.TWII);
     const { marginSignal, instSignal, futOiSignal, optOiSignal } = analyzeChips(quotes, tw);
 
@@ -621,8 +710,8 @@
     const oDetEl = $('#hl-optoi-detail');
     const margin = quotes.MARGIN;
     const inst = quotes.INST;
-    const futOi = quotes.FUT_OI;
-    const optOi = quotes.OPT_OI;
+    const futOi = sanitizeFutOi(quotes.FUT_OI);
+    const optOi = sanitizeOptOi(quotes.OPT_OI);
 
     if (mValEl && mDetEl) {
       if (margin && typeof margin.price === 'number') {
@@ -1393,8 +1482,8 @@
     bodyEl.innerHTML = kind === 'INST'
       ? renderInstSheet(q.INST)
       : kind === 'OPT_OI'
-        ? renderOptOiSheet(q.OPT_OI)
-        : renderFutOiSheet(q.FUT_OI);
+        ? renderOptOiSheet(sanitizeOptOi(q.OPT_OI))
+        : renderFutOiSheet(sanitizeFutOi(q.FUT_OI));
   }
 
   function openChipSheet(kind) {
