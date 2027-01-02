@@ -174,26 +174,49 @@
   }
 
   function bollinger(vals, n = 20, k = 2) {
-    const mb = sma(vals, n);
-    const ub = new Array(vals.length).fill(null);
-    const lb = new Array(vals.length).fill(null);
-    const pctB = new Array(vals.length).fill(null);
-    const bbw = new Array(vals.length).fill(null);
-    for (let i = n - 1; i < vals.length; i++) {
-      const m = mb[i];
-      if (m == null) continue;
-      let sq = 0;
-      for (let j = i - n + 1; j <= i; j++) {
-        const d = vals[j] - m;
-        sq += d * d;
+    const len = vals.length;
+    const mb = new Array(len).fill(null);
+    const ub = new Array(len).fill(null);
+    const lb = new Array(len).fill(null);
+    const pctB = new Array(len).fill(null);
+    const bbw = new Array(len).fill(null);
+    if (n <= 0 || len < n) return { mb, ub, lb, pctB, bbw };
+    const shifted = new Float64Array(len);
+    const base = vals[0];
+    for (let i = 0; i < len; i++) shifted[i] = vals[i] - base;
+    let sum = 0;
+    let sumSq = 0;
+    for (let i = 0; i < len; i++) {
+      const x = shifted[i];
+      sum += x;
+      sumSq += x * x;
+      if (i >= n) {
+        const old = shifted[i - n];
+        sum -= old;
+        sumSq -= old * old;
       }
-      const sd = Math.sqrt(sq / n);
-      const u = m + k * sd;
-      const l = m - k * sd;
-      ub[i] = u;
-      lb[i] = l;
-      pctB[i] = u > l ? (vals[i] - l) / (u - l) : 0.5;
-      bbw[i] = m > 0 ? ((u - l) / m) * 100 : null;
+      if (i >= n - 1) {
+        const mShift = sum / n;
+        const m = mShift + base;
+        const meanSq = sumSq / n;
+        let variance = meanSq - mShift * mShift;
+        if (variance < 0 || (meanSq > 0 && variance < meanSq * 1e-7)) {
+          let sq = 0;
+          for (let j = i - n + 1; j <= i; j++) {
+            const d = vals[j] - m;
+            sq += d * d;
+          }
+          variance = sq / n;
+        }
+        const sd = Math.sqrt(variance);
+        const u = m + k * sd;
+        const l = m - k * sd;
+        mb[i] = m;
+        ub[i] = u;
+        lb[i] = l;
+        pctB[i] = u > l ? (vals[i] - l) / (u - l) : 0.5;
+        bbw[i] = m > 0 ? ((u - l) / m) * 100 : null;
+      }
     }
     return { mb, ub, lb, pctB, bbw };
   }
@@ -221,14 +244,20 @@
   }
 
   function rollingPrevHigh(highs, n) {
-    const out = new Array(highs.length).fill(null);
-    if (n < 1) return out;
-    for (let i = n; i < highs.length; i++) {
-      let mx = -Infinity;
-      for (let j = i - n; j < i; j++) {
-        if (highs[j] > mx) mx = highs[j];
+    const len = highs.length;
+    const out = new Array(len).fill(null);
+    if (n < 1 || len <= n) return out;
+    const dq = new Int32Array(len);
+    let head = 0;
+    let tail = 0;
+    for (let i = 0; i < len; i++) {
+      if (i >= n) {
+        while (head < tail && dq[head] < i - n) head++;
+        out[i] = highs[dq[head]];
       }
-      out[i] = mx;
+      const h = highs[i];
+      while (head < tail && highs[dq[tail - 1]] <= h) tail--;
+      dq[tail++] = i;
     }
     return out;
   }
@@ -386,6 +415,8 @@
       feeSellPct,
       execMode,
       params,
+      summaryOnly = false,
+      _cache = null,
     } = cfg;
 
     const { startIdx, endIdx } = resolveWindowBounds(bars, startDate, endDate);
@@ -393,8 +424,8 @@
       throw new Error('所選日期區間內交易日不足（至少需 5 個交易日）');
     }
 
-    const closes = bars.map((b) => b.c);
-    const highs = bars.map((b) => b.h);
+    const closes = _cache?.closes || bars.map((b) => b.c);
+    const highs = _cache?.highs || bars.map((b) => b.h);
     const buyRate = Math.max(0, Number(feeBuyPct) || 0) / 100;
     const sellRate = Math.max(0, Number(feeSellPct) || 0) / 100;
     const nextOpen = execMode !== 'close';
@@ -405,63 +436,111 @@
     if (strategy === 'bb_pctb' || strategy === 'bb_breakout') {
       const bPeriod = Math.max(5, Math.min(120, Math.round(params.bbPeriod || 20)));
       const bStd = Math.max(0.5, Math.min(4, Number(params.bbStd) || 2));
-      const bb = bollinger(closes, bPeriod, bStd);
+      const bbKey = `${bPeriod}|${bStd}`;
+      let bb = _cache?.bb?.get(bbKey);
+      if (!bb) {
+        bb = bollinger(closes, bPeriod, bStd);
+        if (_cache?.bb) _cache.bb.set(bbKey, bb);
+      }
       ind.bb = bb;
       ind.bPeriod = bPeriod;
       ind.bStd = bStd;
       if (strategy === 'bb_breakout') {
-        const rank = new Array(closes.length).fill(null);
-        for (let i = 0; i < closes.length; i++) {
-          const cur = bb.bbw[i];
-          if (cur == null) continue;
-          const win = bb.bbw.slice(Math.max(0, i - 119), i + 1).filter((v) => v != null);
-          if (win.length) {
-            rank[i] = (win.filter((v) => v <= cur).length / win.length) * 100;
+        let rank = _cache?.bbRank?.get(bbKey);
+        if (!rank) {
+          const bbwArr = bb.bbw;
+          const len = closes.length;
+          rank = new Float64Array(len);
+          for (let i = 0; i < len; i++) {
+            const cur = bbwArr[i];
+            if (cur == null) {
+              rank[i] = -1;
+              continue;
+            }
+            let count = 0;
+            let leq = 0;
+            const start = i > 119 ? i - 119 : 0;
+            for (let j = start; j <= i; j++) {
+              const v = bbwArr[j];
+              if (v != null) {
+                count++;
+                if (v <= cur) leq++;
+              }
+            }
+            rank[i] = count ? (leq / count) * 100 : -1;
           }
+          if (_cache?.bbRank) _cache.bbRank.set(bbKey, rank);
         }
         ind.bbwRank120 = rank;
       }
-      overlays.push(
-        { label: `布林上軌`, color: '#5ab0f0', arr: bb.ub },
-        { label: `${bPeriod}MA中軌`, color: '#f2b544', arr: bb.mb },
-        { label: `布林下軌`, color: '#22d3ee', arr: bb.lb }
-      );
+      if (!summaryOnly) {
+        overlays.push(
+          { label: `布林上軌`, color: '#5ab0f0', arr: bb.ub },
+          { label: `${bPeriod}MA中軌`, color: '#f2b544', arr: bb.mb },
+          { label: `布林下軌`, color: '#22d3ee', arr: bb.lb }
+        );
+      }
     } else if (strategy === 'ma_cross') {
       const sLen = Math.max(2, Math.min(240, Math.round(params.shortMa || 5)));
       const lLen = Math.max(sLen + 1, Math.min(360, Math.round(params.longMa || 20)));
-      ind.shortMa = sma(closes, sLen);
-      ind.longMa = sma(closes, lLen);
+      const getSma = (n) => {
+        let arr = _cache?.sma?.get(n);
+        if (!arr) {
+          arr = sma(closes, n);
+          if (_cache?.sma) _cache.sma.set(n, arr);
+        }
+        return arr;
+      };
+      ind.shortMa = getSma(sLen);
+      ind.longMa = getSma(lLen);
       ind.sLen = sLen;
       ind.lLen = lLen;
-      overlays.push(
-        { label: `短均 ${sLen}MA`, color: '#f1f5f9', arr: ind.shortMa },
-        { label: `長均 ${lLen}MA`, color: '#f2b544', arr: ind.longMa }
-      );
+      if (!summaryOnly) {
+        overlays.push(
+          { label: `短均 ${sLen}MA`, color: '#f1f5f9', arr: ind.shortMa },
+          { label: `長均 ${lLen}MA`, color: '#f2b544', arr: ind.longMa }
+        );
+      }
     } else if (strategy === 'ma_single') {
       const pLen = Math.max(2, Math.min(360, Math.round(params.singleMa || 20)));
-      ind.ma = sma(closes, pLen);
+      let arr = _cache?.sma?.get(pLen);
+      if (!arr) {
+        arr = sma(closes, pLen);
+        if (_cache?.sma) _cache.sma.set(pLen, arr);
+      }
+      ind.ma = arr;
       ind.pLen = pLen;
-      overlays.push({ label: `${pLen}MA`, color: '#22d3ee', arr: ind.ma });
+      if (!summaryOnly) overlays.push({ label: `${pLen}MA`, color: '#22d3ee', arr: ind.ma });
     } else if (strategy === 'rsi_reversion') {
       const rLen = Math.max(2, Math.min(60, Math.round(params.rsiPeriod || 14)));
-      ind.rsi = rsi(closes, rLen);
+      let arr = _cache?.rsi?.get(rLen);
+      if (!arr) {
+        arr = rsi(closes, rLen);
+        if (_cache?.rsi) _cache.rsi.set(rLen, arr);
+      }
+      ind.rsi = arr;
       ind.rLen = rLen;
-      overlays.push({ label: '20MA參考', color: '#f2b544', arr: sma(closes, 20) });
+      if (!summaryOnly) overlays.push({ label: '20MA參考', color: '#f2b544', arr: sma(closes, 20) });
     } else if (strategy === 'breakout_stop') {
       const bLen = Math.max(3, Math.min(250, Math.round(params.breakoutDays || 20)));
-      ind.prevHigh = rollingPrevHigh(highs, bLen);
+      let arr = _cache?.prevHigh?.get(bLen);
+      if (!arr) {
+        arr = rollingPrevHigh(highs, bLen);
+        if (_cache?.prevHigh) _cache.prevHigh.set(bLen, arr);
+      }
+      ind.prevHigh = arr;
       ind.bLen = bLen;
-      overlays.push({ label: `${Math.min(bLen, 20)}MA`, color: '#f2b544', arr: sma(closes, Math.min(bLen, 20)) });
+      if (!summaryOnly) overlays.push({ label: `${Math.min(bLen, 20)}MA`, color: '#f2b544', arr: sma(closes, Math.min(bLen, 20)) });
     } else if (strategy === 'dca') {
-      overlays.push({ label: '20MA', color: '#f2b544', arr: sma(closes, 20) });
+      if (!summaryOnly) overlays.push({ label: '20MA', color: '#f2b544', arr: sma(closes, 20) });
     }
 
     if (strategy === 'dca') {
-      return simulateDca(bars, startIdx, endIdx, buyRate, sellRate, nextOpen, params, overlays);
+      return simulateDca(bars, startIdx, endIdx, buyRate, sellRate, nextOpen, params, overlays, summaryOnly);
     }
 
     if (strategy === 'bb_pctb' && params.bbSignalMode === 'every_signal') {
-      return simulateBbEverySignal(bars, startIdx, endIdx, buyRate, sellRate, nextOpen, params, ind, overlays);
+      return simulateBbEverySignal(bars, startIdx, endIdx, buyRate, sellRate, nextOpen, params, ind, overlays, summaryOnly);
     }
 
     const initCap = Math.max(1000, Number(capital) || 1000000);
@@ -620,7 +699,8 @@
             const entryPb = Number(params.bbEntryPctB ?? 0.85);
             let hadSqueeze = false;
             for (let j = Math.max(0, i - 15); j <= i; j++) {
-              if (ind.bbwRank120[j] != null && ind.bbwRank120[j] <= squeezeTh) {
+              const r = ind.bbwRank120[j];
+              if (r >= 0 && r <= squeezeTh) {
                 hadSqueeze = true;
                 break;
               }
@@ -820,6 +900,18 @@
     const avgHoldDays = closed.length ? closed.reduce((a, t) => a + t.holdDays, 0) / closed.length : null;
     const avgTradeRetPct = closed.length ? closed.reduce((a, t) => a + t.retPct, 0) / closed.length : null;
 
+    if (summaryOnly) {
+      return {
+        isDca: false,
+        isEverySignal: false,
+        stratRetPct,
+        stratCagr,
+        maxDD,
+        winRate,
+        totalTrades: trades.length,
+      };
+    }
+
     const candles = [];
     for (let i = startIdx; i <= endIdx; i++) {
       candles.push({ time: bars[i].date, open: bars[i].o, high: bars[i].h, low: bars[i].l, close: bars[i].c });
@@ -871,7 +963,7 @@
   }
 
   // BB %b「每次訊號獨立買一筆、各自滿期賣出」試算
-  function simulateBbEverySignal(bars, startIdx, endIdx, buyRate, sellRate, nextOpen, params, ind, overlays) {
+  function simulateBbEverySignal(bars, startIdx, endIdx, buyRate, sellRate, nextOpen, params, ind, overlays, summaryOnly = false) {
     const lotAmount = Math.max(1000, Number(params.bbLotAmount) || 100000);
     const entryTh = Number(params.bbEntry ?? 0);
     const exitMode = params.bbExitMode || 'hold_months';
@@ -886,6 +978,8 @@
     const cumPnlSeries = [];
     let pendingOrder = null;
     let realizedPnl = 0;
+    let openShares = 0;
+    let openCost = 0;
     let maxConcurrent = 0;
     let totalFees = 0;
 
@@ -902,6 +996,8 @@
           const fee = lotAmount - gross;
           const shares = gross / px;
           totalFees += fee;
+          openShares += shares;
+          openCost += lotAmount;
           activeLots.push({
             no: trades.length + activeLots.length + 1,
             buyDate: bar.date,
@@ -913,7 +1009,7 @@
             targetDate: exitMode === 'hold_months' ? addCalendarMonths(bar.date, holdMonths) : null,
             buyReason: pendingOrder.reason,
           });
-          markers.push({ time: bar.date, kind: 'buy', text: '買', reason: pendingOrder.reason, price: px });
+          if (!summaryOnly) markers.push({ time: bar.date, kind: 'buy', text: '買', reason: pendingOrder.reason, price: px });
         }
         pendingOrder = null;
       }
@@ -956,7 +1052,9 @@
               sellReason: exitReason,
               open: false,
             });
-            markers.push({ time: bar.date, kind: 'sell', text: '賣', reason: exitReason, price: sellPx });
+            if (!summaryOnly) markers.push({ time: bar.date, kind: 'sell', text: '賣', reason: exitReason, price: sellPx });
+            openShares -= lot.shares;
+            openCost -= lot.totalOut;
             activeLots.splice(idx, 1);
           }
         }
@@ -975,6 +1073,8 @@
             const fee = lotAmount - gross;
             const shares = gross / px;
             totalFees += fee;
+            openShares += shares;
+            openCost += lotAmount;
             activeLots.push({
               no: trades.length + activeLots.length + 1,
               buyDate: bar.date,
@@ -986,14 +1086,17 @@
               targetDate: exitMode === 'hold_months' ? addCalendarMonths(bar.date, holdMonths) : null,
               buyReason: reason,
             });
-            markers.push({ time: bar.date, kind: 'buy', text: '買', reason, price: px });
+            if (!summaryOnly) markers.push({ time: bar.date, kind: 'buy', text: '買', reason, price: px });
           }
         }
       }
 
+      if (activeLots.length === 0) {
+        openShares = 0;
+        openCost = 0;
+      }
       if (activeLots.length > maxConcurrent) maxConcurrent = activeLots.length;
-      const openVal = activeLots.reduce((acc, l) => acc + l.shares * bar.c, 0);
-      const openCost = activeLots.reduce((acc, l) => acc + l.totalOut, 0);
+      const openVal = openShares * bar.c;
       const cumPnl = realizedPnl + (openVal - openCost);
       cumPnlSeries.push({ time: bar.date, pnl: cumPnl });
     }
@@ -1059,6 +1162,18 @@
     const years = calDays / 365.25;
     const bhCagr = years >= 0.1 && bhFinal > 0 ? (Math.pow(bhFinal / peakCapital, 1 / years) - 1) * 100 : null;
 
+    if (summaryOnly) {
+      return {
+        isDca: false,
+        isEverySignal: true,
+        stratRetPct,
+        stratCagr: avgTradeRetPct,
+        maxDD,
+        winRate,
+        totalTrades: trades.length,
+      };
+    }
+
     const candles = [];
     for (let i = startIdx; i <= endIdx; i++) {
       candles.push({ time: bars[i].date, open: bars[i].o, high: bars[i].h, low: bars[i].l, close: bars[i].c });
@@ -1113,7 +1228,7 @@
     };
   }
 
-  function simulateDca(bars, startIdx, endIdx, buyRate, sellRate, nextOpen, params, overlays) {
+  function simulateDca(bars, startIdx, endIdx, buyRate, sellRate, nextOpen, params, overlays, summaryOnly = false) {
     const amount = Math.max(1000, Number(params.dcaAmount) || 20000);
     const freq = params.dcaFreq || 'monthly';
     let shares = 0;
@@ -1196,6 +1311,19 @@
     const { maxDD, peakDate, troughDate } = calcMaxDrawdown(equitySeries);
     const { maxDD: bhMaxDD } = calcMaxDrawdown(bhSeries);
     const avgCost = shares > 0 ? totalInvested / shares : null;
+
+    if (summaryOnly) {
+      const winCount = trades.filter((t) => t.pnl > 0).length;
+      return {
+        isDca: true,
+        isEverySignal: false,
+        stratRetPct,
+        stratCagr: xirr,
+        maxDD,
+        winRate: trades.length ? (winCount / trades.length) * 100 : null,
+        totalTrades: trades.length,
+      };
+    }
 
     const candles = [];
     for (let i = startIdx; i <= endIdx; i++) {
@@ -1307,11 +1435,22 @@
       ];
     }
 
+    const sharedCache = baseCfg._cache || {
+      closes: bars.map((b) => b.c),
+      highs: bars.map((b) => b.h),
+      bb: new Map(),
+      bbRank: new Map(),
+      sma: new Map(),
+      rsi: new Map(),
+      prevHigh: new Map(),
+    };
     const out = [];
     for (const p of presets) {
       try {
         const res = simulateBacktest(bars, {
           ...baseCfg,
+          summaryOnly: true,
+          _cache: sharedCache,
           params: { ...baseCfg.params, ...p.patch },
         });
         const active = Object.entries(p.patch).every(([k, v]) => Number(baseCfg.params[k]) === Number(v) || baseCfg.params[k] === v);
@@ -1547,12 +1686,11 @@
   function destroyCharts() {
     if (btState.charts.eq) {
       btState.charts.eq.remove();
-      btState.charts.eq = null;
     }
     if (btState.charts.sig) {
       btState.charts.sig.remove();
-      btState.charts.sig = null;
     }
+    btState.charts = { eq: null, sig: null };
   }
 
   function renderCharts(res) {
@@ -1560,45 +1698,117 @@
     const eqEl = $('#bt-chart-equity');
     const sigEl = $('#bt-chart-signals');
     if (!eqEl || !sigEl) return;
-    destroyCharts();
 
     if (!LWC) {
+      destroyCharts();
       eqEl.innerHTML = '<div class="empty-chart">圖表元件載入中…</div>';
       sigEl.innerHTML = '<div class="empty-chart">圖表元件載入中…</div>';
+      window.__STOCKDASH_LOAD_LWC__?.().then(() => {
+        if (btState.result === res && !$('#view-backtest')?.hidden) {
+          renderCharts(res);
+        }
+      });
       return;
     }
 
-    eqEl.innerHTML = '';
-    sigEl.innerHTML = '';
-
     const c = schemeColors();
-    const baseOpts = {
-      autoSize: true,
-      layout: { background: { type: 'solid', color: 'transparent' }, textColor: '#8b93a1', fontFamily: 'Inter, sans-serif', fontSize: 11 },
-      grid: { vertLines: { visible: false }, horzLines: { color: 'rgba(255,255,255,0.05)' } },
-      rightPriceScale: { borderVisible: false, minimumWidth: 78 },
-      timeScale: { borderVisible: false, timeVisible: false },
-      crosshair: { mode: 0 },
-      handleScroll: { vertTouchDrag: false },
-    };
-
-    const eqChart = LWC.createChart(eqEl, baseOpts);
     const stratColor = res.netProfit >= 0 ? c.up : c.down;
-    const eqSeries = eqChart.addAreaSeries({
+    let ch = btState.charts;
+
+    if (!ch.eq || !ch.sig || !eqEl.firstElementChild || !sigEl.firstElementChild) {
+      destroyCharts();
+      eqEl.innerHTML = '';
+      sigEl.innerHTML = '';
+
+      const baseOpts = {
+        autoSize: true,
+        layout: { background: { type: 'solid', color: 'transparent' }, textColor: '#8b93a1', fontFamily: 'Inter, sans-serif', fontSize: 11 },
+        grid: { vertLines: { visible: false }, horzLines: { color: 'rgba(255,255,255,0.05)' } },
+        rightPriceScale: { borderVisible: false, minimumWidth: 78 },
+        timeScale: { borderVisible: false, timeVisible: false },
+        crosshair: { mode: 0 },
+        handleScroll: { vertTouchDrag: false },
+      };
+
+      const eqChart = LWC.createChart(eqEl, baseOpts);
+      const eqSeries = eqChart.addAreaSeries({
+        lineColor: stratColor,
+        topColor: stratColor + '44',
+        bottomColor: stratColor + '00',
+        lineWidth: 2,
+        priceLineVisible: false,
+      });
+      const eqInvSeries = eqChart.addLineSeries({
+        color: '#94a3b8',
+        lineWidth: 1.5,
+        lineStyle: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      const eqBhSeries = eqChart.addLineSeries({
+        color: '#5ab0f0',
+        lineWidth: 1.5,
+        lineStyle: res.isDca ? 0 : 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+
+      const sigChart = LWC.createChart(sigEl, baseOpts);
+      const candleSeries = sigChart.addCandlestickSeries({
+        upColor: c.up,
+        downColor: c.down,
+        borderUpColor: c.up,
+        borderDownColor: c.down,
+        wickUpColor: c.up,
+        wickDownColor: c.down,
+        priceLineVisible: false,
+      });
+
+      const syncState = { syncing: false };
+      eqChart.timeScale().subscribeVisibleLogicalRangeChange((r) => {
+        if (!r || syncState.syncing) return;
+        syncState.syncing = true;
+        try {
+          sigChart.timeScale().setVisibleLogicalRange(r);
+        } finally {
+          syncState.syncing = false;
+        }
+      });
+      sigChart.timeScale().subscribeVisibleLogicalRangeChange((r) => {
+        if (!r || syncState.syncing) return;
+        syncState.syncing = true;
+        try {
+          eqChart.timeScale().setVisibleLogicalRange(r);
+        } finally {
+          syncState.syncing = false;
+        }
+      });
+
+      ch = {
+        eq: eqChart,
+        sig: sigChart,
+        eqSeries,
+        eqInvSeries,
+        eqBhSeries,
+        candleSeries,
+        overlaySeries: [],
+        syncState,
+      };
+      btState.charts = ch;
+    }
+
+    ch.eqSeries.applyOptions({
       lineColor: stratColor,
       topColor: stratColor + '44',
       bottomColor: stratColor + '00',
-      lineWidth: 2,
-      priceLineVisible: false,
     });
-    eqSeries.setData(res.equitySeries);
+    ch.eqSeries.setData(res.equitySeries);
 
     const eqLeg = $('#bt-eq-legend');
     if (res.isDca) {
-      const invSeries = eqChart.addLineSeries({ color: '#94a3b8', lineWidth: 1.5, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
-      invSeries.setData(res.investedSeries);
-      const bhSeries = eqChart.addLineSeries({ color: '#5ab0f0', lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
-      bhSeries.setData(res.bhSeries);
+      ch.eqInvSeries.setData(res.investedSeries);
+      ch.eqBhSeries.applyOptions({ lineStyle: 0 });
+      ch.eqBhSeries.setData(res.bhSeries);
       if (eqLeg) {
         eqLeg.innerHTML =
           `<span><i style="background:${stratColor}"></i>定期定額期末市值</span>` +
@@ -1606,34 +1816,49 @@
           `<span><i style="background:#5ab0f0"></i>期初單筆買進持有（同總額）</span>`;
       }
     } else {
-      const bhSeries = eqChart.addLineSeries({ color: '#5ab0f0', lineWidth: 1.5, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
-      bhSeries.setData(res.bhSeries);
+      ch.eqInvSeries.setData([]);
+      ch.eqBhSeries.applyOptions({ lineStyle: 2 });
+      ch.eqBhSeries.setData(res.bhSeries);
       if (eqLeg) {
         eqLeg.innerHTML =
           `<span><i style="background:${stratColor}"></i>${res.isEverySignal ? '獨立筆累計損益曲線（含最高動用本金）' : '策略淨值曲線'}</span>` +
           `<span><i style="background:#5ab0f0"></i>買進持有基準</span>`;
       }
     }
-    eqChart.timeScale().fitContent();
 
-    const sigChart = LWC.createChart(sigEl, baseOpts);
-    const candleSeries = sigChart.addCandlestickSeries({
+    ch.candleSeries.applyOptions({
       upColor: c.up,
       downColor: c.down,
       borderUpColor: c.up,
       borderDownColor: c.down,
       wickUpColor: c.up,
       wickDownColor: c.down,
-      priceLineVisible: false,
     });
-    candleSeries.setData(res.candles);
+    ch.candleSeries.setData(res.candles);
 
     const legParts = [];
+    let ovIdx = 0;
     for (const ov of res.overlayLines) {
       if (!ov.data.length) continue;
-      const ls = sigChart.addLineSeries({ color: ov.color, lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+      let ls = ch.overlaySeries[ovIdx];
+      if (!ls) {
+        ls = ch.sig.addLineSeries({
+          color: ov.color,
+          lineWidth: 1.5,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
+        });
+        ch.overlaySeries[ovIdx] = ls;
+      } else {
+        ls.applyOptions({ color: ov.color });
+      }
       ls.setData(ov.data);
       legParts.push(`<span><i style="background:${ov.color}"></i>${esc(ov.label)}</span>`);
+      ovIdx++;
+    }
+    for (let j = ovIdx; j < ch.overlaySeries.length; j++) {
+      ch.overlaySeries[j].setData([]);
     }
 
     const lwcMarkers = res.markers.map((m) => ({
@@ -1643,11 +1868,15 @@
       shape: m.kind === 'buy' ? 'arrowUp' : 'arrowDown',
       text: m.text,
     }));
-    candleSeries.setMarkers(lwcMarkers);
-    sigChart.timeScale().fitContent();
+    ch.candleSeries.setMarkers(lwcMarkers);
 
-    eqChart.timeScale().subscribeVisibleLogicalRangeChange((r) => r && sigChart.timeScale().setVisibleLogicalRange(r));
-    sigChart.timeScale().subscribeVisibleLogicalRangeChange((r) => r && eqChart.timeScale().setVisibleLogicalRange(r));
+    ch.syncState.syncing = true;
+    try {
+      ch.eq.timeScale().fitContent();
+      ch.sig.timeScale().fitContent();
+    } finally {
+      ch.syncState.syncing = false;
+    }
 
     const sigLeg = $('#bt-sig-legend');
     if (sigLeg) {
@@ -1657,8 +1886,6 @@
         `<span><b style="color:${c.down}">▼ 賣出</b></span>` +
         `<span>日 K 訊號</span>`;
     }
-
-    btState.charts = { eq: eqChart, sig: sigChart };
   }
 
   function renderKpis(res) {
@@ -1879,7 +2106,16 @@
     if (!btState.dataObj || !btState.dataObj.rows?.length) return;
     try {
       const bars = prepareBars(btState.dataObj.rows, btState.useAdj && btState.dataObj.hasAdj);
-      const res = simulateBacktest(bars, {
+      const sharedCache = {
+        closes: bars.map((b) => b.c),
+        highs: bars.map((b) => b.h),
+        bb: new Map(),
+        bbRank: new Map(),
+        sma: new Map(),
+        rsi: new Map(),
+        prevHigh: new Map(),
+      };
+      const baseCfg = {
         strategy: btState.strategy,
         startDate: btState.startDate,
         endDate: btState.endDate,
@@ -1888,20 +2124,13 @@
         feeSellPct: btState.feeSellPct,
         execMode: btState.execMode,
         params: btState.params,
-      });
+        _cache: sharedCache,
+      };
+      const res = simulateBacktest(bars, baseCfg);
       btState.result = res;
       if (errBox) errBox.hidden = true;
       renderKpis(res);
-      renderSweep(runSweep(bars, {
-        strategy: btState.strategy,
-        startDate: btState.startDate,
-        endDate: btState.endDate,
-        capital: btState.capital,
-        feeBuyPct: btState.feeBuyPct,
-        feeSellPct: btState.feeSellPct,
-        execMode: btState.execMode,
-        params: btState.params,
-      }));
+      renderSweep(runSweep(bars, baseCfg));
       renderCharts(res);
       renderTrades(res.trades);
     } catch (err) {
@@ -2132,8 +2361,9 @@
       executeAndRender();
     });
 
+    let suppressNextViewLoad = false;
     window.addEventListener('stockdash:view', (e) => {
-      if (e.detail?.view === 'backtest') {
+      if (e.detail?.view === 'backtest' && !suppressNextViewLoad) {
         if (!btState.dataObj && !btState.loading) {
           loadTargetAndRun(btState.target, false);
         } else if (btState.result) {
@@ -2171,7 +2401,12 @@
       }
       renderScenarioPills();
       renderTargetPills();
-      window.__STOCKDASH_SET_VIEW__?.('backtest');
+      suppressNextViewLoad = true;
+      try {
+        window.__STOCKDASH_SET_VIEW__?.('backtest');
+      } finally {
+        suppressNextViewLoad = false;
+      }
       loadTargetAndRun(presetHit ? presetHit.key : upper, false);
     };
 
