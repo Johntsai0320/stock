@@ -1,0 +1,87 @@
+name: CI Smoke E2E
+
+on:
+  push:
+    branches: ["main", "master"]
+    paths-ignore:
+      - "**.md"
+      - ".gitignore"
+  pull_request:
+    branches: ["main", "master"]
+    paths-ignore:
+      - "**.md"
+      - ".gitignore"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Check JS syntax
+        run: |
+          node --check site/app.js
+          node --check site/gooaye.js
+          node --check site/backtest.js
+          node --check scripts/fetch-data.mjs
+
+      - name: Build minified static bundle (mirrors deploy.yml)
+        run: |
+          rm -rf _dist
+          mkdir -p _dist/vendor
+          cp site/*.html site/*.json _dist/
+          cp -r site/vendor/* _dist/vendor/
+          npx --yes esbuild@0.25.0 site/app.js site/gooaye.js site/backtest.js site/styles.css \
+            --minify --outdir=_dist --allow-overwrite
+
+      - name: Set up uv & Python 3.12
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+          python-version: "3.12"
+
+      - name: Install Playwright & Chromium
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv playwright
+          .venv/bin/playwright install --with-deps chromium
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Run Playwright E2E smoke test
+        run: python scripts/smoke_e2e.py --dir _dist --out-dir smoke-evidence
+
+      - name: Upload smoke evidence artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: stock-smoke-evidence
+          path: smoke-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: PR size advisory
+        if: github.event_name == 'pull_request'
+        env:
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          ADDITIONS: ${{ github.event.pull_request.additions }}
+          DELETIONS: ${{ github.event.pull_request.deletions }}
+        run: |
+          TOTAL=$((ADDITIONS + DELETIONS))
+          echo "PR size: ${CHANGED_FILES} files, +${ADDITIONS}/-${DELETIONS} (${TOTAL} lines)"
+          if [ "$CHANGED_FILES" -gt 15 ] || [ "$TOTAL" -gt 800 ]; then
+            echo "::warning::PR exceeds atomic target (<=15 files, <=800 lines). Consider splitting."
+          fi
