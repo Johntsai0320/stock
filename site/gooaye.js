@@ -19,6 +19,13 @@
   const gState = {
     view: 'market',
     data: null,
+    metaLoaded: false,
+    episodesLoaded: false,
+    episodesLoading: false,
+    episodesPromise: null,
+    classicSet: new Set(),
+    epSearch: [],
+    dirty: { regime: false, all: false },
     loading: false,
     filter: 'all',
     query: '',
@@ -28,6 +35,7 @@
     chipSheet: null,
     chipDate: null,
     instUnit: 'yi',
+    chipHtmlCache: new Map(),
   };
 
   function loadJson(key, fallback) {
@@ -57,8 +65,22 @@
     SOX: 'America/New_York',
   };
 
+  const TW_OFFSET_MS = 8 * 3600000;
+  const pad2 = (n) => (n < 10 ? '0' + n : '' + n);
+  const _dtfDateCache = new Map();
+  const _indexMetricsCache = new WeakMap();
+
   function dateInTz(ms, tz) {
-    return new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ms));
+    if (tz === 'Asia/Taipei') {
+      const d = new Date(ms + TW_OFFSET_MS);
+      return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+    }
+    let fmt = _dtfDateCache.get(tz);
+    if (!fmt) {
+      fmt = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' });
+      _dtfDateCache.set(tz, fmt);
+    }
+    return fmt.format(new Date(ms));
   }
 
   function calcBbMetrics(closes, n = 20, k = 2) {
@@ -68,18 +90,34 @@
     const bbw = new Array(len).fill(null);
     const ub = new Array(len).fill(null);
     const lb = new Array(len).fill(null);
+    const shifted = new Float64Array(len);
+    const base = closes[0];
+    for (let i = 0; i < len; i++) shifted[i] = closes[i] - base;
     let sum = 0;
+    let sumSq = 0;
     for (let i = 0; i < len; i++) {
-      sum += closes[i];
-      if (i >= n) sum -= closes[i - n];
+      const x = shifted[i];
+      sum += x;
+      sumSq += x * x;
+      if (i >= n) {
+        const old = shifted[i - n];
+        sum -= old;
+        sumSq -= old * old;
+      }
       if (i >= n - 1) {
-        const m = sum / n;
-        let sq = 0;
-        for (let j = i - n + 1; j <= i; j++) {
-          const d = closes[j] - m;
-          sq += d * d;
+        const mShift = sum / n;
+        const m = mShift + base;
+        const meanSq = sumSq / n;
+        let variance = meanSq - mShift * mShift;
+        if (variance < 0 || (meanSq > 0 && variance < meanSq * 1e-7)) {
+          let sq = 0;
+          for (let j = i - n + 1; j <= i; j++) {
+            const d = closes[j] - m;
+            sq += d * d;
+          }
+          variance = sq / n;
         }
-        const sd = Math.sqrt(sq / n);
+        const sd = Math.sqrt(variance);
         const u = m + k * sd;
         const l = m - k * sd;
         ub[i] = u;
@@ -98,8 +136,16 @@
     const prev2Bbw = prev2 >= 0 ? bbw[prev2] : null;
     if (curPctB == null || curBbw == null) return null;
 
-    const validWin = bbw.slice(Math.max(0, len - 120)).filter((v) => typeof v === 'number' && Number.isFinite(v));
-    const rank120 = validWin.length ? (validWin.filter((v) => v <= curBbw).length / validWin.length) * 100 : 50;
+    let validCount = 0;
+    let leqCount = 0;
+    for (let j = Math.max(0, len - 120); j < len; j++) {
+      const v = bbw[j];
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        validCount++;
+        if (v <= curBbw) leqCount++;
+      }
+    }
+    const rank120 = validCount ? (leqCount / validCount) * 100 : 50;
     const bbwChg = prev1Bbw != null ? curBbw - prev1Bbw : 0;
     const bbwRel = prev1Bbw > 0 ? bbwChg / prev1Bbw : 0;
     const flare = ub[last] != null && lb[last] != null && ub[prev1] != null && lb[prev1] != null && ub[last] > ub[prev1] && lb[last] < lb[prev1];
@@ -133,6 +179,22 @@
   function calcIndexMetrics(q, key) {
     if (!q || !Array.isArray(q.daily) || q.daily.length < 5) return null;
     const tz = q.tz || INDEX_TZ[key || q.key] || 'UTC';
+    const dailyLen = q.daily.length;
+    const lastTs = q.daily[dailyLen - 1]?.[0];
+    const cached = _indexMetricsCache.get(q);
+    if (
+      cached
+      && cached.dailyRef === q.daily
+      && cached.dailyLen === dailyLen
+      && cached.lastTs === lastTs
+      && cached.price === q.price
+      && cached.high === q.high
+      && cached.low === q.low
+      && cached.time === q.time
+      && cached.tz === tz
+    ) {
+      return cached.metrics;
+    }
     const byDate = new Map();
     for (const b of q.daily) {
       if (!Array.isArray(b) || b.length < 5) continue;
@@ -219,7 +281,7 @@
     }
 
     const bb = calcBbMetrics(closes);
-    return {
+    const metrics = {
       price,
       pct52,
       hi52,
@@ -245,6 +307,18 @@
       bbLabel: bb?.bbLabel ?? null,
       bbCls: bb?.bbCls ?? 'neutral',
     };
+    _indexMetricsCache.set(q, {
+      dailyRef: q.daily,
+      dailyLen,
+      lastTs,
+      price: q.price,
+      high: q.high,
+      low: q.low,
+      time: q.time,
+      tz,
+      metrics,
+    });
+    return metrics;
   }
 
   function fmtBias(v) {
@@ -254,6 +328,36 @@
 
   function biasCls(v) {
     return typeof v === 'number' && Number.isFinite(v) ? (v >= 0 ? 'up' : 'down') : '';
+  }
+
+  function indexEpisodes(data) {
+    gState.classicSet = new Set(data?.classicIds || []);
+    const eps = Array.isArray(data?.episodes) ? data.episodes : [];
+    gState.epSearch = eps.map((ep) => ({
+      ep,
+      numStr: String(ep.n),
+      epTag: `ep${ep.n}`,
+      year: (ep.d || '').slice(0, 4),
+      hay: `${(ep.t || '').toLowerCase()}\0${(ep.s || '').toLowerCase()}`,
+    }));
+  }
+
+  let epObserver = null;
+  function observeEpisodesSection() {
+    if (gState.episodesLoaded || gState.episodesLoading || epObserver) return;
+    const sec = $('#g-eps');
+    if (!sec || typeof IntersectionObserver !== 'function') {
+      loadEpisodes();
+      return;
+    }
+    epObserver = new IntersectionObserver((entries) => {
+      if (entries.some((ent) => ent.isIntersecting)) {
+        epObserver.disconnect();
+        epObserver = null;
+        loadEpisodes();
+      }
+    }, { rootMargin: '250px' });
+    epObserver.observe(sec);
   }
 
   function setView(view) {
@@ -273,22 +377,105 @@
       btn.setAttribute('aria-selected', String(active));
     });
 
-    if (isG && !gState.data && !gState.loading) {
-      loadData();
-    } else if (isG) {
-      renderRegimeSection(window.__STOCKDASH_QUOTES__ || {});
+    if (isG) {
+      if (!gState.metaLoaded && !gState.loading) {
+        loadData();
+      } else {
+        if (gState.dirty.all) {
+          gState.dirty.all = false;
+          gState.dirty.regime = false;
+          renderAllGooaye();
+        } else if (gState.dirty.regime) {
+          gState.dirty.regime = false;
+          renderRegimeSection(window.__STOCKDASH_QUOTES__ || {});
+        }
+        observeEpisodesSection();
+      }
     }
     window.dispatchEvent(new CustomEvent('stockdash:view', { detail: { view: gState.view } }));
   }
   window.__STOCKDASH_SET_VIEW__ = setView;
 
+  async function loadEpisodes() {
+    if (gState.episodesLoaded) return gState.data?.episodes || [];
+    if (gState.episodesPromise) return gState.episodesPromise;
+    gState.episodesLoading = true;
+    const countEl = $('#gooaye-ep-count');
+    if (countEl && !gState.episodesLoaded) countEl.textContent = '載入逐字稿索引中…';
+
+    gState.episodesPromise = (async () => {
+      try {
+        let eps = null;
+        try {
+          const res = await fetch('gooaye-episodes.json', { cache: 'no-cache' });
+          if (res.ok) eps = await res.json();
+        } catch {}
+        if (!Array.isArray(eps)) {
+          const res = await fetch('gooaye-data.json', { cache: 'no-cache' });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          const full = await res.json();
+          if (!gState.data) gState.data = full;
+          else gState.data.classicIds = gState.data.classicIds || full.classicIds;
+          eps = Array.isArray(full.episodes) ? full.episodes : [];
+        }
+        if (!gState.data) gState.data = { meta: { range: 'EP1–EP711' }, classicIds: [], episodes: [] };
+        gState.data.episodes = eps;
+        indexEpisodes(gState.data);
+        gState.episodesLoaded = true;
+        if (gState.view === 'gooaye') {
+          renderEpisodes();
+        } else {
+          gState.dirty.all = true;
+        }
+        return eps;
+      } catch (err) {
+        const list = $('#gooaye-ep-list');
+        if (list) list.innerHTML = `<div class="g-empty">載入股癌集數資料失敗：${esc(err.message)}</div>`;
+        return [];
+      } finally {
+        gState.episodesLoading = false;
+        gState.episodesPromise = null;
+      }
+    })();
+    return gState.episodesPromise;
+  }
+
   async function loadData() {
     gState.loading = true;
     try {
-      const res = await fetch('gooaye-data.json', { cache: 'no-cache' });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      gState.data = await res.json();
-      renderAllGooaye();
+      let data = null;
+      let loadedFull = false;
+      try {
+        const res = await fetch('gooaye-meta.json', { cache: 'no-cache' });
+        if (res.ok) {
+          data = await res.json();
+          if (Array.isArray(data?.episodes)) loadedFull = true;
+        }
+      } catch {}
+      if (!data) {
+        const res = await fetch('gooaye-data.json', { cache: 'no-cache' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        data = await res.json();
+        loadedFull = true;
+      }
+      gState.data = data;
+      gState.metaLoaded = true;
+      gState.classicSet = new Set(data.classicIds || []);
+      if (loadedFull) {
+        indexEpisodes(data);
+        gState.episodesLoaded = true;
+      } else {
+        gState.data.episodes = [];
+        gState.epSearch = [];
+      }
+      if (gState.view === 'gooaye') {
+        gState.dirty.all = false;
+        gState.dirty.regime = false;
+        renderAllGooaye();
+        if (!loadedFull) observeEpisodesSection();
+      } else {
+        gState.dirty.all = true;
+      }
     } catch (err) {
       const list = $('#gooaye-ep-list');
       if (list) list.innerHTML = `<div class="g-empty">載入股癌資料失敗：${esc(err.message)}</div>`;
@@ -696,7 +883,11 @@
       </article>
     `;
 
-    wrap.innerHTML = mHtml + iHtml + fHtml + oHtml;
+    const nextHtml = mHtml + iHtml + fHtml + oHtml;
+    if (gState.chipHtmlCache.get(selector) !== nextHtml) {
+      gState.chipHtmlCache.set(selector, nextHtml);
+      wrap.innerHTML = nextHtml;
+    }
   }
 
   function renderChipHighlight(quotes) {
@@ -1790,18 +1981,25 @@
   }
 
   function getFilteredEpisodes() {
-    if (!gState.data) return [];
-    const classicSet = new Set(gState.data.classicIds || []);
+    if (!gState.data || !gState.epSearch.length) return [];
+    const classicSet = gState.classicSet;
+    const isClassic = gState.filter === 'classic';
+    const isYear = /^\d{4}$/.test(gState.filter);
+    const filterYear = isYear ? gState.filter : '';
     const q = gState.query.trim().toLowerCase();
     const epNumQuery = q.replace(/^ep/, '');
 
-    return gState.data.episodes.filter((ep) => {
-      if (gState.filter === 'classic' && !classicSet.has(ep.n)) return false;
-      if (/^\d{4}$/.test(gState.filter) && !ep.d.startsWith(gState.filter)) return false;
-      if (!q) return true;
-      if (String(ep.n) === epNumQuery || `ep${ep.n}`.includes(q)) return true;
-      return ep.t.toLowerCase().includes(q) || ep.s.toLowerCase().includes(q);
-    });
+    const out = [];
+    for (let i = 0; i < gState.epSearch.length; i++) {
+      const rec = gState.epSearch[i];
+      const ep = rec.ep;
+      if (isClassic && !classicSet.has(ep.n)) continue;
+      if (isYear && rec.year !== filterYear) continue;
+      if (!q || rec.numStr === epNumQuery || rec.epTag.includes(q) || rec.hay.includes(q)) {
+        out.push(ep);
+      }
+    }
+    return out;
   }
 
   function renderEpisodes() {
@@ -1810,8 +2008,16 @@
     const moreWrap = $('#gooaye-ep-more-wrap');
     if (!list || !gState.data) return;
 
+    if (!gState.episodesLoaded) {
+      const total = gState.data?.meta?.episodeCount || 0;
+      if (countEl) countEl.textContent = gState.episodesLoading ? '載入逐字稿索引中…' : (total ? `共 ${total} 集（捲動或搜尋時載入）` : '捲動或搜尋時載入…');
+      list.innerHTML = gState.episodesLoading ? '<div class="g-empty">載入逐字稿索引中…</div>' : '<div class="g-empty">捲動至此區塊或輸入關鍵字即自動載入完整逐字稿索引。</div>';
+      if (moreWrap) moreWrap.hidden = true;
+      return;
+    }
+
     const matched = getFilteredEpisodes();
-    const classicSet = new Set(gState.data.classicIds || []);
+    const classicSet = gState.classicSet;
     if (countEl) {
       countEl.textContent = `顯示 ${Math.min(gState.limit, matched.length)} / ${matched.length} 集（總計 ${gState.data.episodes.length} 集）`;
     }
@@ -1859,6 +2065,8 @@
       renderChipCards('#grid-twchip', q);
       if (gState.view === 'gooaye') {
         renderRegimeSection(q);
+      } else {
+        gState.dirty.regime = true;
       }
       if (gState.chipSheet) {
         renderChipSheet(q);
@@ -1992,6 +2200,7 @@
         gState.filter = btn.dataset.era;
         gState.limit = PAGE_SIZE;
         renderFilters();
+        if (!gState.episodesLoaded) loadEpisodes();
         renderEpisodes();
         $('#g-eps')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       });
@@ -2005,6 +2214,7 @@
         gState.filter = btn.dataset.filter;
         gState.limit = PAGE_SIZE;
         renderFilters();
+        if (!gState.episodesLoaded) loadEpisodes();
         renderEpisodes();
       });
     }
@@ -2013,6 +2223,7 @@
     if (searchEl) {
       let timer = null;
       searchEl.addEventListener('input', () => {
+        if (!gState.episodesLoaded) loadEpisodes();
         clearTimeout(timer);
         timer = setTimeout(() => {
           gState.query = searchEl.value;
@@ -2025,6 +2236,7 @@
     const moreBtn = $('#gooaye-ep-more');
     if (moreBtn) {
       moreBtn.addEventListener('click', () => {
+        if (!gState.episodesLoaded) loadEpisodes();
         gState.limit += PAGE_SIZE;
         renderEpisodes();
       });

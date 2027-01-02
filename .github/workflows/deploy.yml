@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
   pages: write
   id-token: write
   actions: write
@@ -27,28 +27,103 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+
+      - name: Restore previous snapshot cache
+        id: snap-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          node-version: 20
+          path: |
+            site/data.json
+            site/live.json
+            site/history.json
+          key: stock-snapshot-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            stock-snapshot-
+
+      - name: Record pre-fetch snapshot hashes
+        id: pre
+        run: |
+          OLD_DATA_HASH=""
+          if [ -f site/live.json ]; then
+            OLD_DATA_HASH="$(node -e "try{console.log(JSON.parse(require('fs').readFileSync('site/live.json','utf8')).dataHash||'')}catch{}")"
+          fi
+          OLD_CACHE_SHA=""
+          if [ -f site/data.json ]; then
+            OLD_CACHE_SHA="$(sha256sum site/data.json | awk '{print $1}')"
+          fi
+          echo "data_hash=${OLD_DATA_HASH}" >> "$GITHUB_OUTPUT"
+          echo "cache_sha=${OLD_CACHE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "ts=$(date -u +%Y%m%dT%H%M%SZ)" >> "$GITHUB_OUTPUT"
+
       - name: Fetch market data
         env:
           SITE_URL: https://johntsai0320.github.io/stock/
         run: node scripts/fetch-data.mjs
-      - name: Commit updated data.json to force CDN cache purge
+
+      - name: Detect snapshot changes
+        id: diff
+        env:
+          OLD_DATA_HASH: ${{ steps.pre.outputs.data_hash }}
+          OLD_CACHE_SHA: ${{ steps.pre.outputs.cache_sha }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -f site/data.json
-          git commit -m "Auto update market data [skip ci]" || echo "No changes to data.json"
-          git push origin main || true
+          NEW_DATA_HASH=""
+          if [ -f site/live.json ]; then
+            NEW_DATA_HASH="$(node -e "try{console.log(JSON.parse(require('fs').readFileSync('site/live.json','utf8')).dataHash||'')}catch{}")"
+          fi
+          NEW_CACHE_SHA=""
+          if [ -f site/data.json ]; then
+            NEW_CACHE_SHA="$(sha256sum site/data.json | awk '{print $1}')"
+          fi
 
-      - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+          SHOULD_SAVE="false"
+          if [ -n "$NEW_CACHE_SHA" ] && [ "$NEW_CACHE_SHA" != "$OLD_CACHE_SHA" ]; then
+            SHOULD_SAVE="true"
+          fi
 
-      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+          SHOULD_DEPLOY="false"
+          if [ "$EVENT_NAME" = "push" ]; then
+            SHOULD_DEPLOY="true"
+          elif [ -z "$OLD_DATA_HASH" ] || [ -z "$NEW_DATA_HASH" ] || [ "$NEW_DATA_HASH" != "$OLD_DATA_HASH" ]; then
+            SHOULD_DEPLOY="true"
+          fi
+
+          echo "should_save=${SHOULD_SAVE}" >> "$GITHUB_OUTPUT"
+          echo "should_deploy=${SHOULD_DEPLOY}" >> "$GITHUB_OUTPUT"
+          echo "old_data_hash=${OLD_DATA_HASH} new_data_hash=${NEW_DATA_HASH} should_save=${SHOULD_SAVE} should_deploy=${SHOULD_DEPLOY}"
+
+      - name: Save snapshot cache
+        if: steps.diff.outputs.should_save == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: site
+          path: |
+            site/data.json
+            site/live.json
+            site/history.json
+          key: stock-snapshot-${{ steps.pre.outputs.ts }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Build minified Pages artifact
+        if: steps.diff.outputs.should_deploy == 'true'
+        run: |
+          rm -rf _dist
+          mkdir -p _dist/vendor
+          cp site/*.html site/*.json _dist/
+          cp -r site/vendor/* _dist/vendor/
+          npx --yes esbuild site/app.js site/gooaye.js site/backtest.js site/styles.css \
+            --minify --outdir=_dist --allow-overwrite
+
+      - if: steps.diff.outputs.should_deploy == 'true'
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+
+      - if: steps.diff.outputs.should_deploy == 'true'
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        with:
+          path: _dist
+
       - id: deployment
+        if: steps.diff.outputs.should_deploy == 'true'
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+
       - name: Retrigger next run for high-frequency live cycle
         if: always()
         env:
@@ -70,5 +145,3 @@ jobs:
           if [ $SUCCESS -ne 1 ]; then
             echo "Warning: All 8 dispatch attempts failed. Fallback cron will resume."
           fi
-
-

@@ -10,9 +10,10 @@
 
   const SCHEMA_VERSION = 3;
   const CACHE_KEY = `stockdash:v${SCHEMA_VERSION}_3`;
+  const HIST_CACHE_KEY = `stockdash:hist:v${SCHEMA_VERSION}`;
   const CACHE_MAX_AGE = 1000 * 60 * 60 * 18; // 18 小時以上的快取直接丟棄
-  const SNAPSHOT_INTERVAL = 8_000;  // 每 8 秒自動抓取雲端快照（極速同步）
-  const LIVE_INTERVAL = 15_000;     // 每 15 秒嘗試抓取即時報價
+  const POLL_OPEN_INTERVAL = 15_000;   // 任一市場開盤中：每 15 秒更新
+  const POLL_CLOSED_INTERVAL = 60_000; // 全市場休市中：每 60 秒更新
 
   const ORDER = {
     tw: ['TWII', 'TPEX', '2330', '0050', 'VIXTWN'],
@@ -55,7 +56,7 @@
   // Yahoo 有時回傳 USDTWD=X
   Y2KEY['USDTWD=X'] = 'USDTWD';
 
-  // 公開 CORS 代理（依序嘗試，支援包裝型與直通型）
+  // 公開 CORS 代理（首選雙路競速 hedged Promise.any，保留健康代理偏好）
   const PROXIES = [
     {
       name: 'allorigins',
@@ -84,14 +85,25 @@
     },
   ];
 
+  const savedProxyIdx = (() => {
+    try {
+      const v = Number(localStorage.getItem('stockdash:proxy'));
+      return Number.isInteger(v) && v >= 0 && v < PROXIES.length ? v : 0;
+    } catch {
+      return 0;
+    }
+  })();
+
   const $ = (s, r = document) => r.querySelector(s);
   const state = {
     quotes: {},
     snapshotAt: 0,
+    liveEtag: null,
+    historyHash: null,
     liveAt: 0,
     liveOk: false,
     futLiveOk: false,
-    proxyIdx: 0,
+    proxyIdx: savedProxyIdx,
     scheme: localStorage.getItem('stockdash:scheme') || 'tw',
     openKey: null,
     range: '1d',
@@ -203,19 +215,68 @@
   const signed = (v, d) => (isNum(v) ? (v > 0 ? '+' : v < 0 ? '−' : '') + fmt(Math.abs(v), d) : '—');
   const arrow = (dir) => (dir === 'up' ? '▲' : dir === 'down' ? '▼' : '■');
 
+  const TW_OFFSET_MS = 8 * 3600000;
+  const WKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const pad2 = (n) => (n < 10 ? '0' + n : '' + n);
+  const _dtfPartsCache = new Map();
+  const _dtfTimeCache = new Map();
+  const _tzOffCache = new Map();
+
   function tzParts(ms, tz) {
-    const p = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false, weekday: 'short' })
-      .formatToParts(new Date(ms))
-      .reduce((a, x) => ((a[x.type] = x.value), a), {});
-    return { date: `${p.year}-${p.month}-${p.day}`, hh: +p.hour % 24, mm: +p.minute, wd: p.weekday };
+    if (tz === 'Asia/Taipei') {
+      const d = new Date(ms + TW_OFFSET_MS);
+      return {
+        date: `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`,
+        hh: d.getUTCHours(),
+        mm: d.getUTCMinutes(),
+        wd: WKDAYS[d.getUTCDay()],
+      };
+    }
+    let fmt = _dtfPartsCache.get(tz);
+    if (!fmt) {
+      fmt = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false, weekday: 'short' });
+      _dtfPartsCache.set(tz, fmt);
+    }
+    const parts = fmt.formatToParts(new Date(ms));
+    let y = '', mo = '', da = '', hh = '0', mm = '0', wd = '';
+    for (let i = 0; i < parts.length; i++) {
+      const x = parts[i];
+      switch (x.type) {
+        case 'year': y = x.value; break;
+        case 'month': mo = x.value; break;
+        case 'day': da = x.value; break;
+        case 'hour': hh = x.value; break;
+        case 'minute': mm = x.value; break;
+        case 'weekday': wd = x.value; break;
+      }
+    }
+    return { date: `${y}-${mo}-${da}`, hh: +hh % 24, mm: +mm, wd };
   }
   const tzOffsetSec = (ms, tz) => {
+    if (tz === 'Asia/Taipei') return 28800;
+    const ck = `${tz}|${Math.floor(ms / 3600000)}`;
+    let off = _tzOffCache.get(ck);
+    if (off !== undefined) return off;
     const p = tzParts(ms, tz);
     const asUTC = Date.UTC(+p.date.slice(0, 4), +p.date.slice(5, 7) - 1, +p.date.slice(8, 10), p.hh, p.mm);
-    return Math.round((asUTC - Math.floor(ms / 60000) * 60000) / 1000);
+    off = Math.round((asUTC - Math.floor(ms / 60000) * 60000) / 1000);
+    if (_tzOffCache.size > 2048) _tzOffCache.clear();
+    _tzOffCache.set(ck, off);
+    return off;
   };
-  const timeStr = (ms, tz = 'Asia/Taipei') =>
-    isNum(ms) && ms > 0 ? new Intl.DateTimeFormat('zh-TW', { timeZone: tz, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(ms)) : '—';
+  const timeStr = (ms, tz = 'Asia/Taipei') => {
+    if (!isNum(ms) || ms <= 0) return '—';
+    if (tz === 'Asia/Taipei') {
+      const d = new Date(ms + TW_OFFSET_MS);
+      return `${pad2(d.getUTCMonth() + 1)}/${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+    }
+    let fmt = _dtfTimeCache.get(tz);
+    if (!fmt) {
+      fmt = new Intl.DateTimeFormat('zh-TW', { timeZone: tz, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+      _dtfTimeCache.set(tz, fmt);
+    }
+    return fmt.format(new Date(ms));
+  };
   const ago = (ms) => {
     const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
     if (s < 60) return `${s} 秒前`;
@@ -287,9 +348,48 @@
     try {
       for (let i = localStorage.length - 1; i >= 0; i--) {
         const k = localStorage.key(i);
-        if (k && /^stockdash:v[\w.]+$/.test(k) && k !== CACHE_KEY) localStorage.removeItem(k);
+        if (k && ((/^stockdash:v[\w.]+$/.test(k) && k !== CACHE_KEY) || (/^stockdash:hist:v[\w.]+$/.test(k) && k !== HIST_CACHE_KEY))) {
+          localStorage.removeItem(k);
+        }
       }
     } catch {}
+  }
+  function loadHistoryCache() {
+    try {
+      const h = JSON.parse(localStorage.getItem(HIST_CACHE_KEY) || 'null');
+      if (!h || h.version !== SCHEMA_VERSION || !h.historyHash || !h.quotes) {
+        localStorage.removeItem(HIST_CACHE_KEY);
+        return null;
+      }
+      return h;
+    } catch {
+      localStorage.removeItem(HIST_CACHE_KEY);
+      return null;
+    }
+  }
+  function saveHistoryCache(historyHash, historyQuotes) {
+    if (!historyHash || !historyQuotes) return;
+    try {
+      localStorage.setItem(HIST_CACHE_KEY, JSON.stringify({ version: SCHEMA_VERSION, historyHash, savedAt: Date.now(), quotes: historyQuotes }));
+    } catch {}
+  }
+  function attachHistoryMap(historyQuotes) {
+    let attached = false;
+    if (!historyQuotes || typeof historyQuotes !== 'object') return false;
+    for (const [k, h] of Object.entries(historyQuotes)) {
+      if (!h || typeof h !== 'object') continue;
+      if (!state.quotes[k]) state.quotes[k] = { key: k };
+      const q = state.quotes[k];
+      if (Array.isArray(h.daily) && h.daily.length && q.daily !== h.daily) {
+        q.daily = h.daily;
+        attached = true;
+      }
+      if (Array.isArray(h.history) && h.history.length && q.history !== h.history) {
+        q.history = h.history;
+        attached = true;
+      }
+    }
+    return attached;
   }
   function loadCache() {
     purgeOldCaches();
@@ -316,7 +416,13 @@
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
       try {
-        localStorage.setItem(CACHE_KEY, JSON.stringify({ version: SCHEMA_VERSION, savedAt: Date.now(), snapshotAt: state.snapshotAt, quotes: state.quotes }));
+        const slimQuotes = {};
+        for (const [k, q] of Object.entries(state.quotes)) {
+          if (!q || typeof q !== 'object') continue;
+          const { daily, history, ...rest } = q;
+          slimQuotes[k] = rest;
+        }
+        localStorage.setItem(CACHE_KEY, JSON.stringify({ version: SCHEMA_VERSION, savedAt: Date.now(), snapshotAt: state.snapshotAt, quotes: slimQuotes }));
       } catch {}
     }, 500);
   }
@@ -406,6 +512,9 @@
     }
 
     if (!nq.daily || !nq.daily.length) merged.daily = old.daily || [];
+    if (!nq.history || !nq.history.length) {
+      if (old.history) merged.history = old.history;
+    }
 
     if (nq.group === 'fut' && old.intraday?.length && nq.intraday?.length && old.sessionDate === nq.sessionDate) {
       const map = new Map([...old.intraday, ...nq.intraday].map((p) => [p[0], p]));
@@ -426,8 +535,38 @@
       }
     }
 
+    const oldIntra = old.intraday || [];
+    const newIntra = merged.intraday || [];
+    const oldLast = oldIntra[oldIntra.length - 1];
+    const newLast = newIntra[newIntra.length - 1];
+    const sameCore = old.price === merged.price
+      && old.prevClose === merged.prevClose
+      && old.open === merged.open
+      && old.high === merged.high
+      && old.low === merged.low
+      && old.volume === merged.volume
+      && old.time === merged.time
+      && old.stale === merged.stale
+      && old.source === merged.source
+      && old.date === merged.date
+      && old.chg === merged.chg
+      && old.chgPct === merged.chgPct
+      && old.turnoverYi === merged.turnoverYi
+      && old.sessionDate === merged.sessionDate
+      && old.marketStatus === merged.marketStatus
+      && old.rating === merged.rating
+      && old.daily?.length === merged.daily?.length
+      && old.history?.length === merged.history?.length
+      && oldIntra.length === newIntra.length
+      && oldLast?.[0] === newLast?.[0]
+      && oldLast?.[1] === newLast?.[1]
+      && old.proxies?.fut?.price === merged.proxies?.fut?.price
+      && old.proxies?.fut?.time === merged.proxies?.fut?.time
+      && old.proxies?.etf?.price === merged.proxies?.etf?.price
+      && old.proxies?.etf?.time === merged.proxies?.etf?.time;
+
     state.quotes[nq.key] = merged;
-    return true;
+    return !sameCore;
   }
 
 
@@ -445,45 +584,106 @@
 
   async function viaProxy(url, opts = {}, validate = () => true) {
     const n = PROXIES.length;
-    for (let i = 0; i < n; i++) {
-      const idx = (state.proxyIdx + i) % n;
-      const proxy = PROXIES[idx];
+    const order = [];
+    for (let i = 0; i < n; i++) order.push((state.proxyIdx + i) % n);
+
+    const runBatch = async (indices) => {
+      const controllers = indices.map(() => new AbortController());
+      const timers = [];
+      const tasks = indices.map((idx, slot) => {
+        const proxy = PROXIES[idx];
+        const ctl = controllers[slot];
+        timers.push(setTimeout(() => ctl.abort(), 6000));
+        return fetch(proxy.build(url), { cache: 'no-store', ...opts, signal: ctl.signal })
+          .then(async (res) => {
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            const raw = await res.json();
+            const j = proxy.unwrap(raw);
+            if (!validate(j)) throw new Error('validate failed');
+            return { idx, data: j };
+          });
+      });
       try {
-        const fullUrl = proxy.build(url);
-        const res = await fetchWithTimeout(fullUrl, { cache: 'no-store', ...opts }, 6000);
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const raw = await res.json();
-        const j = proxy.unwrap(raw);
-        if (!validate(j)) throw new Error('validate failed');
-        if (idx !== state.proxyIdx) {
-          state.proxyIdx = idx;
-          try { localStorage.setItem('stockdash:proxy', idx); } catch {}
+        const winner = await Promise.any(tasks);
+        controllers.forEach((ctl, slot) => {
+          if (indices[slot] !== winner.idx) ctl.abort();
+        });
+        if (winner.idx !== state.proxyIdx) {
+          state.proxyIdx = winner.idx;
+          try { localStorage.setItem('stockdash:proxy', String(winner.idx)); } catch {}
         }
-        return j;
-      } catch (e) {
-        // 嘗試下一個代理
+        return winner.data;
+      } finally {
+        timers.forEach(clearTimeout);
       }
+    };
+
+    for (let offset = 0; offset < order.length; offset += 2) {
+      const batch = order.slice(offset, offset + 2);
+      try {
+        return await runBatch(batch);
+      } catch {}
     }
     throw new Error('all proxies failed');
   }
 
-  async function loadSnapshot() {
-    const res = await fetchWithTimeout(`data.json?t=${Date.now()}&_r=${Math.random().toString(36).slice(2)}`, {
-      cache: 'no-store',
-      headers: {
-        'Cache-Control': 'no-cache, no-store, must-revalidate',
-        Pragma: 'no-cache',
-      },
-    }, 8000);
+  async function loadFullFallback() {
+    const res = await fetchWithTimeout(`data.json?t=${Date.now()}`, { cache: 'no-store' }, 8000);
     if (!res.ok) throw new Error('data.json ' + res.status);
     const j = await res.json();
     if (j.version !== SCHEMA_VERSION) throw new Error('schema mismatch');
-    const prevSnap = state.snapshotAt;
+    const firstSnap = state.snapshotAt === 0;
     state.snapshotAt = j.generatedAt;
-    let changed = false;
+    if (j.historyHash) state.historyHash = j.historyHash;
+    let changed = firstSnap;
     for (const q of Object.values(j.quotes || {})) changed = mergeQuote(q) || changed;
-    if (j.generatedAt !== prevSnap) changed = true;
     return changed;
+  }
+
+  async function ensureHistoryForHash(historyHash) {
+    if (!historyHash || historyHash === state.historyHash) return false;
+    const cached = loadHistoryCache();
+    if (cached && cached.historyHash === historyHash) {
+      const attached = attachHistoryMap(cached.quotes);
+      state.historyHash = historyHash;
+      return attached;
+    }
+    const res = await fetchWithTimeout('history.json', { cache: 'no-cache' }, 8000);
+    if (!res.ok) throw new Error('history.json ' + res.status);
+    const hj = await res.json();
+    if (hj.version !== SCHEMA_VERSION || !hj.quotes) throw new Error('history schema mismatch');
+    const attached = attachHistoryMap(hj.quotes);
+    state.historyHash = hj.historyHash || historyHash;
+    saveHistoryCache(state.historyHash, hj.quotes);
+    return attached;
+  }
+
+  async function loadSnapshot() {
+    try {
+      const headers = {};
+      if (state.liveEtag) headers['If-None-Match'] = state.liveEtag;
+      const res = await fetchWithTimeout('live.json', { cache: 'no-cache', headers }, 6000);
+      if (res.status === 304) return false;
+      if (!res.ok) throw new Error('live.json ' + res.status);
+      const etag = res.headers.get('etag');
+      if (etag) state.liveEtag = etag;
+      const j = await res.json();
+      if (j.version !== SCHEMA_VERSION || !j.quotes) throw new Error('live schema mismatch');
+      const firstSnap = state.snapshotAt === 0;
+      state.snapshotAt = j.generatedAt;
+      let changed = firstSnap;
+      if (j.historyHash && j.historyHash !== state.historyHash) {
+        try {
+          changed = (await ensureHistoryForHash(j.historyHash)) || changed;
+        } catch {
+          return await loadFullFallback();
+        }
+      }
+      for (const q of Object.values(j.quotes)) changed = mergeQuote(q) || changed;
+      return changed;
+    } catch {
+      return await loadFullFallback();
+    }
   }
 
 
@@ -877,7 +1077,12 @@
 
 
   const lastPrices = {};
+  const cardStateCache = new Map();
+  let lastFxSig = '';
+  let lastAdrSig = '';
+
   function renderCards() {
+    const pendingFlashes = [];
     for (const [g, keys] of Object.entries(ORDER)) {
       const grid = $(`#grid-${g}`);
       for (const key of keys) {
@@ -894,19 +1099,129 @@
           grid.appendChild(el);
         }
         const q = state.quotes[key];
-        el.classList.toggle('skeleton', !q);
-        el.innerHTML = cardHTML(key);
-        if (q && isNum(q.price) && isNum(lastPrices[key]) && q.price !== lastPrices[key]) {
-          const cls = q.price > lastPrices[key] ? 'flash-up' : 'flash-down';
+        const prevCard = cardStateCache.get(key);
+        if (!q) {
+          if (!prevCard || !prevCard.skeleton) {
+            el.classList.add('skeleton');
+            el.innerHTML = cardHTML(key);
+            cardStateCache.set(key, { skeleton: true });
+          }
+          continue;
+        }
+
+        const d = decimalsFor(key);
+        const { chg, pct, dir } = calc(q);
+        const st = marketStatus(q);
+        const isFut = q.group === 'fut';
+        const intra = q.intraday || [];
+        const intraLast = intra.length ? intra[intra.length - 1] : null;
+        const badgeKey = key === 'FGI' || key === 'VIX' || key === 'VIXTWN' ? `${q.price}` : `${st.cls}|${st.text}`;
+        const sparkSig = `${dir}|${q.prevClose}|${intra.length}|${intraLast?.[0]}|${intraLast?.[1]}`;
+        const zoneSig = key === 'FGI' || key === 'VIX' || key === 'VIXTWN' ? `${key}|${q.price}` : '';
+        const extSig = q.proxies ? `${q.proxies.fut?.price}|${q.proxies.fut?.prevClose}|${q.proxies.etf?.price}|${q.proxies.etf?.prevClose}|${q.proxies.etf?.time}` : '';
+        const metaSig = `${q.prevClose}|${q.high}|${q.low}|${q.prevWeek}|${q.prevMonth}|${q.time}`;
+        const symSig = isFut ? `${q.symbol}|${q.contract}` : '';
+        const fullSig = `${state.scheme}|${symSig}|${badgeKey}|${q.price}|${chg}|${pct}|${dir}|${sparkSig}|${zoneSig}|${extSig}|${metaSig}`;
+
+        if (prevCard && !prevCard.skeleton && prevCard.fullSig === fullSig) {
+          continue;
+        }
+
+        const wasSkeleton = !prevCard || prevCard.skeleton;
+        el.classList.remove('skeleton');
+
+        if (wasSkeleton) {
+          el.innerHTML = cardHTML(key);
+        } else {
+          // 僅更新實際變動的子區塊，保留未變更的 SVG 與 DOM
+          const meta = META[key];
+          if (prevCard.symSig !== symSig) {
+            const symEl = el.querySelector('.card-sym');
+            if (symEl) symEl.textContent = isFut ? `${(q.symbol || '').replace(/-[FM]$/, '')} · ${q.contract || ''}` : meta.symbol;
+          }
+          if (prevCard.badgeKey !== badgeKey) {
+            const badgeEl = el.querySelector('.badge');
+            if (badgeEl) {
+              let badgeHTML = `<span class="badge ${st.cls}">${st.text}</span>`;
+              if (key === 'FGI') {
+                const fz = getFgiZone(q.price);
+                if (fz) badgeHTML = `<span class="badge zone-badge ${fz.cls}">${fz.label} (${fz.en})</span>`;
+              } else if (key === 'VIX') {
+                const vz = getVixZone(q.price);
+                if (vz) badgeHTML = `<span class="badge zone-badge ${vz.cls}">${vz.short}</span>`;
+              } else if (key === 'VIXTWN') {
+                const vt = getVixTwnZone(q.price);
+                if (vt) badgeHTML = `<span class="badge zone-badge ${vt.cls}">${vt.short}</span>`;
+              }
+              badgeEl.outerHTML = badgeHTML;
+            }
+          }
+          if (prevCard.price !== q.price || prevCard.dir !== dir || prevCard.chg !== chg || prevCard.pct !== pct) {
+            const priceEl = el.querySelector('.price');
+            if (priceEl) {
+              priceEl.className = `price ${dir}`;
+              priceEl.textContent = fmt(q.price, d);
+            }
+            const chgEl = el.querySelector('.chg');
+            if (chgEl) {
+              chgEl.className = `chg ${dir}`;
+              chgEl.innerHTML = `<span>${arrow(dir)} ${signed(chg, d)}</span><span class="pct">${signed(pct, 2)}%</span>`;
+            }
+          }
+          if (prevCard.sparkSig !== sparkSig) {
+            const sparkEl = el.querySelector('.spark');
+            if (sparkEl) sparkEl.outerHTML = sparkSVG(q, dir);
+          }
+          if (prevCard.zoneSig !== zoneSig) {
+            const zoneEl = el.querySelector('.zone-box');
+            const nextZone = zoneLegendHTML(key, q.price);
+            if (zoneEl && nextZone) zoneEl.outerHTML = nextZone;
+            else if (!zoneEl && nextZone) el.querySelector('.spark')?.insertAdjacentHTML('afterend', nextZone);
+          }
+          if (prevCard.extSig !== extSig) {
+            const extEl = el.querySelector('.card-ext');
+            const nextExt = extStripHTML(key, q);
+            if (extEl) {
+              if (nextExt) extEl.outerHTML = nextExt;
+              else extEl.remove();
+            } else if (nextExt) {
+              el.querySelector('.card-meta')?.insertAdjacentHTML('beforebegin', nextExt);
+            }
+          }
+          if (prevCard.metaSig !== metaSig) {
+            const metaEl = el.querySelector('.card-meta');
+            if (metaEl) {
+              const baseLabel = isFut ? (key === 'TXF_D' ? '昨結' : '參考') : '昨收';
+              const timeDisplay = isNum(q.time) && q.time > 0
+                ? `<span title="台北時間 ${timeStr(q.time, 'Asia/Taipei')}${meta.tz && meta.tz.startsWith('America/') ? '（美東 ' + timeStr(q.time, 'America/New_York') + '）' : ''}">${timeStr(q.time, 'Asia/Taipei')}</span>`
+                : '<span>—</span>';
+              const nextMeta = key === 'FGI'
+                ? `<div class="card-meta"><span>昨收<b class="num">${fmt(q.prevClose, d)}</b></span><span>1週前<b class="num">${fmt(q.prevWeek, d)}</b></span><span>1月前<b class="num">${fmt(q.prevMonth, d)}</b></span>${timeDisplay}</div>`
+                : `<div class="card-meta"><span>${baseLabel}<b class="num">${fmt(q.prevClose, d)}</b></span><span>高<b class="num">${fmt(q.high, d)}</b></span><span>低<b class="num">${fmt(q.low, d)}</b></span>${timeDisplay}</div>`;
+              metaEl.outerHTML = nextMeta;
+            }
+          }
+        }
+
+        if (isNum(q.price) && isNum(lastPrices[key]) && q.price !== lastPrices[key]) {
           const p = el.querySelector('.price');
           if (p) {
             p.classList.remove('flash-up', 'flash-down');
-            void p.offsetWidth;
-            p.classList.add(cls);
+            pendingFlashes.push([p, q.price > lastPrices[key] ? 'flash-up' : 'flash-down']);
           }
         }
-        if (q) lastPrices[key] = q.price;
+        lastPrices[key] = q.price;
+        cardStateCache.set(key, { skeleton: false, fullSig, symSig, badgeKey, price: q.price, chg, pct, dir, sparkSig, zoneSig, extSig, metaSig });
       }
+    }
+    if (pendingFlashes.length) {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          for (let i = 0; i < pendingFlashes.length; i++) {
+            pendingFlashes[i][0].classList.add(pendingFlashes[i][1]);
+          }
+        });
+      });
     }
     renderHighlight();
   }
@@ -914,17 +1229,25 @@
   function renderHighlight() {
     const fx = state.quotes.USDTWD, tsm = state.quotes.TSM, tw = state.quotes['2330'];
     if (fx && isNum(fx.price)) {
-      const c = calc(fx);
-      $('#fx-value').innerHTML = `<span class="${c.dir}">${fmt(fx.price, 3)}</span>`;
-      $('#fx-detail').innerHTML = `<span class="${c.dir}">${arrow(c.dir)} ${signed(c.chg, 3)} (${signed(c.pct, 2)}%)</span> · 昨收 ${fmt(fx.prevClose, 3)}`;
+      const fxSig = `${fx.price}|${fx.prevClose}`;
+      if (fxSig !== lastFxSig) {
+        lastFxSig = fxSig;
+        const c = calc(fx);
+        $('#fx-value').innerHTML = `<span class="${c.dir}">${fmt(fx.price, 3)}</span>`;
+        $('#fx-detail').innerHTML = `<span class="${c.dir}">${arrow(c.dir)} ${signed(c.chg, 3)} (${signed(c.pct, 2)}%)</span> · 昨收 ${fmt(fx.prevClose, 3)}`;
+      }
     }
     if (fx && tsm && tw && isNum(fx.price) && isNum(tsm.price) && isNum(tw.price) && tw.price > 0) {
-      const perShare = (tsm.price * fx.price) / 5; // 1 ADR = 5 股普通股
-      const prem = (perShare / tw.price - 1) * 100;
-      const p = round(prem, 2);
-      const dir = p > 0 ? 'up' : p < 0 ? 'down' : 'flat';
-      $('#adr-value').innerHTML = `<span class="${dir}">${p > 0 ? '溢價 ' : p < 0 ? '折價 ' : ''}${signed(p, 2)}%</span>`;
-      $('#adr-detail').textContent = `ADR 換算 ${fmt(perShare, 1)} vs 現股 ${fmt(tw.price, 2)}（匯率 ${fmt(fx.price, 3)}）`;
+      const adrSig = `${tsm.price}|${fx.price}|${tw.price}`;
+      if (adrSig !== lastAdrSig) {
+        lastAdrSig = adrSig;
+        const perShare = (tsm.price * fx.price) / 5; // 1 ADR = 5 股普通股
+        const prem = (perShare / tw.price - 1) * 100;
+        const p = round(prem, 2);
+        const dir = p > 0 ? 'up' : p < 0 ? 'down' : 'flat';
+        $('#adr-value').innerHTML = `<span class="${dir}">${p > 0 ? '溢價 ' : p < 0 ? '折價 ' : ''}${signed(p, 2)}%</span>`;
+        $('#adr-detail').textContent = `ADR 換算 ${fmt(perShare, 1)} vs 現股 ${fmt(tw.price, 2)}（匯率 ${fmt(fx.price, 3)}）`;
+      }
     }
   }
 
@@ -952,12 +1275,13 @@
       dot.className = 'dot';
       txt.textContent = '載入中…';
     }
-    $('#foot-meta').textContent = state.snapshotAt ? `雲端快照產生時間：${timeStr(state.snapshotAt)}（台北）· 行情每分鐘自動更新` : '';
+    $('#foot-meta').textContent = state.snapshotAt ? `雲端快照產生時間：${timeStr(state.snapshotAt)}（台北）· 行情自動更新` : '';
   }
 
-  function renderAll() {
-    renderCards();
+  function renderAll(changed = true) {
     renderStatus();
+    if (!changed) return;
+    renderCards();
     if (state.openKey) updateSheet(false);
     saveCache();
     window.__STOCKDASH_QUOTES__ = state.quotes;
@@ -996,37 +1320,80 @@
 
   function bollingerSeries(vals, n = 20, k = 2) {
     const len = vals.length;
-    const mb = sma(vals, n);
+    const mb = new Array(len).fill(null);
     const ub = new Array(len).fill(null);
     const lb = new Array(len).fill(null);
     const pctB = new Array(len).fill(null);
     const bbw = new Array(len).fill(null);
-    for (let i = n - 1; i < len; i++) {
-      const m = mb[i];
-      if (m == null) continue;
-      let sq = 0;
-      for (let j = i - n + 1; j <= i; j++) {
-        const d = vals[j] - m;
-        sq += d * d;
+    if (n <= 0 || len < n) return { mb, ub, lb, pctB, bbw };
+    const shifted = new Float64Array(len);
+    const base = vals[0];
+    for (let i = 0; i < len; i++) shifted[i] = vals[i] - base;
+    let sum = 0;
+    let sumSq = 0;
+    for (let i = 0; i < len; i++) {
+      const x = shifted[i];
+      sum += x;
+      sumSq += x * x;
+      if (i >= n) {
+        const old = shifted[i - n];
+        sum -= old;
+        sumSq -= old * old;
       }
-      const sd = Math.sqrt(sq / n);
-      const u = m + k * sd;
-      const l = m - k * sd;
-      ub[i] = u;
-      lb[i] = l;
-      const w = u - l;
-      pctB[i] = w > 0 ? (vals[i] - l) / w : 0.5;
-      bbw[i] = m > 0 ? (w / m) * 100 : null;
+      if (i >= n - 1) {
+        const mShift = sum / n;
+        const m = mShift + base;
+        const meanSq = sumSq / n;
+        let variance = meanSq - mShift * mShift;
+        if (variance < 0 || (meanSq > 0 && variance < meanSq * 1e-7)) {
+          let sq = 0;
+          for (let j = i - n + 1; j <= i; j++) {
+            const d = vals[j] - m;
+            sq += d * d;
+          }
+          variance = sq / n;
+        }
+        const sd = Math.sqrt(variance);
+        const u = m + k * sd;
+        const l = m - k * sd;
+        mb[i] = m;
+        ub[i] = u;
+        lb[i] = l;
+        const w = u - l;
+        pctB[i] = w > 0 ? (vals[i] - l) / w : 0.5;
+        bbw[i] = m > 0 ? (w / m) * 100 : null;
+      }
     }
     return { mb, ub, lb, pctB, bbw };
   }
 
-  /** 日 K 對齊最新報價：依交易時區去重排序，最後一根若為同一交易日則以現價校正，否則補上今日 K 棒 */
+  const _alignedCache = new WeakMap();
+  const _dailyIndCache = new WeakMap();
+
+  /** 日 K 對齊最新報價：依交易時區去重排序並以 WeakMap 快取，避免重複計算 */
   function alignedDaily(q, tz) {
+    const daily = q?.daily;
+    const dailyLen = Array.isArray(daily) ? daily.length : 0;
+    const lastTs = dailyLen ? daily[dailyLen - 1]?.[0] : null;
+    const cached = _alignedCache.get(q);
+    if (
+      cached
+      && cached.dailyRef === daily
+      && cached.dailyLen === dailyLen
+      && cached.lastTs === lastTs
+      && cached.price === q.price
+      && cached.high === q.high
+      && cached.low === q.low
+      && cached.time === q.time
+      && cached.tz === tz
+    ) {
+      return cached.rows;
+    }
+
     const byDate = new Map();
     const isVixTwn = q.key === 'VIXTWN';
     const okVal = (v) => (isVixTwn ? validVixTwn(v) : isNum(v));
-    for (const r of q.daily || []) {
+    for (const r of daily || []) {
       if (!Array.isArray(r) || r.length < 5 || !isNum(r[0]) || !okVal(r[4])) continue;
       const date = tzParts(r[0], tz).date;
       const o = okVal(r[1]) ? r[1] : r[4];
@@ -1035,24 +1402,56 @@
       byDate.set(date, { date, o, h, l, c: r[4] });
     }
     const rows = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
-    if (!rows.length || !okVal(q.price) || !q.time) return rows;
-    const today = quoteTradeDate(q, q.time, tz);
-    const last = rows[rows.length - 1];
-    if (last.date === today) {
-      last.c = q.price;
-      last.h = Math.max(last.h, q.price, okVal(q.high) ? q.high : -Infinity);
-      last.l = Math.min(last.l, q.price, okVal(q.low) ? q.low : Infinity);
-    } else if (today > last.date) {
-      const o = okVal(q.open) ? q.open : q.price;
-      rows.push({
-        date: today,
-        o,
-        h: Math.max(o, q.price, okVal(q.high) ? q.high : -Infinity),
-        l: Math.min(o, q.price, okVal(q.low) ? q.low : Infinity),
-        c: q.price,
-      });
+    if (rows.length && okVal(q.price) && q.time) {
+      const today = quoteTradeDate(q, q.time, tz);
+      const last = rows[rows.length - 1];
+      if (last.date === today) {
+        last.c = q.price;
+        last.h = Math.max(last.h, q.price, okVal(q.high) ? q.high : -Infinity);
+        last.l = Math.min(last.l, q.price, okVal(q.low) ? q.low : Infinity);
+      } else if (today > last.date) {
+        const o = okVal(q.open) ? q.open : q.price;
+        rows.push({
+          date: today,
+          o,
+          h: Math.max(o, q.price, okVal(q.high) ? q.high : -Infinity),
+          l: Math.min(o, q.price, okVal(q.low) ? q.low : Infinity),
+          c: q.price,
+        });
+      }
     }
+    _alignedCache.set(q, {
+      dailyRef: daily,
+      dailyLen,
+      lastTs,
+      price: q.price,
+      high: q.high,
+      low: q.low,
+      time: q.time,
+      tz,
+      rows,
+    });
     return rows;
+  }
+
+  function computeDailyIndicators(rows) {
+    if (!rows || !rows.length) return null;
+    const cached = _dailyIndCache.get(rows);
+    if (cached) return cached;
+    const closes = rows.map((r) => r.c);
+    const ind = {
+      closes,
+      m5: sma(closes, 5),
+      m10: sma(closes, 10),
+      m20: sma(closes, 20),
+      m60: sma(closes, 60),
+      m120: sma(closes, 120),
+      m240: sma(closes, 240),
+      rsi: rsi(closes, 14),
+      bb: bollingerSeries(closes, 20, 2),
+    };
+    _dailyIndCache.set(rows, ind);
+    return ind;
   }
 
   // ---------------- 詳細走勢 Bottom Sheet ----------------
@@ -1100,16 +1499,17 @@
   }
 
   // ---------------- 均線型態與多空排列、黃金/死亡交叉分析 ----------------
-  function analyzeMovingAverages(rows, currentPrice) {
+  function analyzeMovingAverages(rows, currentPrice, pre = null) {
     if (!rows || rows.length < 5) return null;
-    const closes = rows.map((r) => r.c);
+    const ind = pre || computeDailyIndicators(rows);
+    const closes = ind.closes;
     const len = closes.length;
-    const m5 = sma(closes, 5);
-    const m10 = sma(closes, 10);
-    const m20 = sma(closes, 20);
-    const m60 = sma(closes, 60);
-    const m120 = sma(closes, 120);
-    const m240 = sma(closes, 240);
+    const m5 = ind.m5;
+    const m10 = ind.m10;
+    const m20 = ind.m20;
+    const m60 = ind.m60;
+    const m120 = ind.m120;
+    const m240 = ind.m240;
 
     const cur5 = m5[len - 1];
     const cur10 = m10[len - 1];
@@ -1442,13 +1842,18 @@
   }
 
   // ---------------- 布林極限 %b 與帶寬 BBW 真假突破分析 ----------------
-  function analyzeBollinger(rows, currentPrice) {
+  function analyzeBollinger(rows, currentPrice, pre = null) {
     if (!rows || rows.length < 22) return null;
-    const closes = rows.map((r) => r.c);
-    const len = closes.length;
-    if (isNum(currentPrice) && currentPrice > 0) closes[len - 1] = currentPrice;
-    const bb = bollingerSeries(closes, 20, 2);
+    const len = rows.length;
     const last = len - 1;
+    let bb;
+    if (pre && (!isNum(currentPrice) || currentPrice <= 0 || currentPrice === rows[last].c)) {
+      bb = pre.bb;
+    } else {
+      const closes = pre ? pre.closes.slice() : rows.map((r) => r.c);
+      if (isNum(currentPrice) && currentPrice > 0) closes[last] = currentPrice;
+      bb = bollingerSeries(closes, 20, 2);
+    }
     const prev1 = len - 2;
     const prev2 = len - 3;
     const pctB = bb.pctB[last];
@@ -1474,15 +1879,25 @@
     const bbwLow120 = sortedWin[0] ?? curBbw;
     const bbwHigh120 = sortedWin[sortedWin.length - 1] ?? curBbw;
     const squeezeThresh = sortedWin[Math.floor((sortedWin.length - 1) * 0.25)] ?? curBbw;
-    const rank120 = validWin.length ? (validWin.filter((v) => v <= curBbw).length / validWin.length) * 100 : 50;
+    let leqCur = 0;
+    for (let i = 0; i < validWin.length; i++) if (validWin[i] <= curBbw) leqCur++;
+    const rank120 = validWin.length ? (leqCur / validWin.length) * 100 : 50;
 
     let minRecentRank = rank120;
     for (let k = Math.max(20, len - 9); k < last; k++) {
       const bk = bb.bbw[k];
       if (!isNum(bk)) continue;
-      const w = bb.bbw.slice(Math.max(0, k - 119), k + 1).filter(isNum);
-      if (w.length) {
-        const rk = (w.filter((v) => v <= bk).length / w.length) * 100;
+      let cnt = 0;
+      let leq = 0;
+      for (let j = Math.max(0, k - 119); j <= k; j++) {
+        const v = bb.bbw[j];
+        if (isNum(v)) {
+          cnt++;
+          if (v <= bk) leq++;
+        }
+      }
+      if (cnt) {
+        const rk = (leq / cnt) * 100;
         if (rk < minRecentRank) minRecentRank = rk;
       }
     }
@@ -1673,14 +2088,15 @@
     $('#sheet-chg').innerHTML = `<span>${arrow(dir)} ${signed(chg, d)}</span><span class="pct">${signed(pct, 2)}%</span>`;
     for (const b of document.querySelectorAll('#sheet-tabs .tab')) b.setAttribute('aria-selected', String(b.dataset.range === state.range));
 
-    const series = buildSeries(q, tz);
+    const rows = q.daily?.length ? alignedDaily(q, tz) : [];
+    const pre = rows.length ? computeDailyIndicators(rows) : null;
+    const series = buildSeries(q, tz, rows, pre);
     drawCharts(series, q, rebuild);
 
-    const rows = alignedDaily(q, tz);
-    const diag = analyzeMovingAverages(rows, q.price);
+    const diag = analyzeMovingAverages(rows, q.price, pre);
     const maEl = $('#sheet-ma');
     if (maEl) maEl.innerHTML = renderMaPanel(diag, d);
-    const bbDiag = analyzeBollinger(rows, q.price);
+    const bbDiag = analyzeBollinger(rows, q.price, pre);
     const bbEl = $('#sheet-bb');
     if (bbEl) bbEl.innerHTML = renderBbPanel(bbDiag, d);
     const pctbValEl = $('#pctb-val');
@@ -1804,7 +2220,7 @@
   }
 
 
-  function buildSeries(q, tz) {
+  function buildSeries(q, tz, preRows = null, pre = null) {
     if (state.range === '1d') {
       const pts = (q.intraday || []).filter((p) => isNum(p[1]));
       const off = pts.length ? tzOffsetSec(pts[pts.length - 1][0], tz) : 0;
@@ -1834,11 +2250,11 @@
         rsi: line.map((p, i) => (r[i] != null ? { time: p.time, value: r[i] } : null)),
       };
     }
-    const rows = alignedDaily(q, tz);
-    const closes = rows.map((r) => r.c);
-    const m5 = sma(closes, 5), m10 = sma(closes, 10), m20 = sma(closes, 20), m60 = sma(closes, 60), m120 = sma(closes, 120), m240 = sma(closes, 240);
-    const r = rsi(closes, 14);
-    const bbAll = bollingerSeries(closes, 20, 2);
+    const rows = preRows || alignedDaily(q, tz);
+    const ind = pre || computeDailyIndicators(rows);
+    const m5 = ind.m5, m10 = ind.m10, m20 = ind.m20, m60 = ind.m60, m120 = ind.m120, m240 = ind.m240;
+    const r = ind.rsi;
+    const bbAll = ind.bb;
     const bbwWin = bbAll.bbw.slice(Math.max(0, rows.length - 120)).filter(isNum).sort((a, b) => a - b);
     const bbwSqueezeThresh = bbwWin.length ? bbwWin[Math.floor((bbwWin.length - 1) * 0.25)] : null;
     const n = { '3m': 63, '6m': 126, '1y': 260 }[state.range] || 126;
@@ -1869,7 +2285,7 @@
     if (!LWC) {
       mainEl.innerHTML = '<div class="empty-chart">圖表元件載入中…</div>';
       if (bbSubWrap) bbSubWrap.hidden = true;
-      setTimeout(() => state.openKey && updateSheet(true), 600);
+      loadLwc().then(() => { if (state.openKey) updateSheet(true); });
       return;
     }
     const c = colors();
@@ -2194,17 +2610,123 @@
     throw new Error(`找不到「${key}」的歷史日K資料（台股請輸入代號如 2317／006208，美股如 NVDA／SPY）`);
   };
 
-  // ---------------- 更新循環 ----------------
+  // ---------------- 延遲載入圖表與回測引擎 ----------------
+  let lwcPromise = null;
+  let btPromise = null;
+  let suppressBtViewRedispatch = false;
+
+  function loadScriptOnce(src) {
+    return new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = src;
+      s.async = true;
+      s.onload = () => resolve();
+      s.onerror = () => {
+        s.remove();
+        reject(new Error(`failed to load ${src}`));
+      };
+      document.head.appendChild(s);
+    });
+  }
+
+  function loadLwc() {
+    if (window.LightweightCharts) return Promise.resolve(window.LightweightCharts);
+    if (!lwcPromise) {
+      lwcPromise = loadScriptOnce('vendor/lightweight-charts.standalone.production.js')
+        .then(() => window.LightweightCharts)
+        .catch((err) => {
+          lwcPromise = null;
+          throw err;
+        });
+    }
+    return lwcPromise;
+  }
+
+  function loadBacktest() {
+    if (window.__STOCKDASH_BACKTEST_ENGINE__ && !window.__STOCKDASH_BACKTEST_ENGINE__.__isStub) {
+      return loadLwc().then(() => window.__STOCKDASH_BACKTEST_ENGINE__);
+    }
+    if (!btPromise) {
+      btPromise = Promise.all([
+        loadLwc(),
+        loadScriptOnce('backtest.js?v=4'),
+      ])
+        .then(() => window.__STOCKDASH_BACKTEST_ENGINE__)
+        .catch((err) => {
+          btPromise = null;
+          throw err;
+        });
+    }
+    return btPromise;
+  }
+
+  window.__STOCKDASH_LOAD_LWC__ = loadLwc;
+  window.__STOCKDASH_LOAD_BACKTEST__ = loadBacktest;
+
+  const openBacktestStub = (key) => {
+    suppressBtViewRedispatch = true;
+    loadBacktest()
+      .then(() => {
+        if (typeof window.__STOCKDASH_OPEN_BACKTEST__ === 'function' && !window.__STOCKDASH_OPEN_BACKTEST__.__isStub) {
+          window.__STOCKDASH_OPEN_BACKTEST__(key);
+        }
+      })
+      .finally(() => {
+        suppressBtViewRedispatch = false;
+      });
+  };
+  openBacktestStub.__isStub = true;
+  if (!window.__STOCKDASH_OPEN_BACKTEST__) {
+    window.__STOCKDASH_OPEN_BACKTEST__ = openBacktestStub;
+  }
+
+  if (!window.__STOCKDASH_BACKTEST_ENGINE__) {
+    const engineStub = { __isStub: true };
+    for (const method of ['simulateBacktest', 'prepareBars', 'bollinger', 'addCalendarMonths', 'calcMaxDrawdown', 'calcSharpe', 'calcXirr', 'runSweep']) {
+      engineStub[method] = async (...args) => {
+        const real = await loadBacktest();
+        if (!real || real.__isStub || typeof real[method] !== 'function') {
+          throw new Error(`backtest engine method unavailable: ${method}`);
+        }
+        return real[method](...args);
+      };
+    }
+    window.__STOCKDASH_BACKTEST_ENGINE__ = engineStub;
+  }
+
+  window.addEventListener('stockdash:view', (e) => {
+    if (e.detail?.view === 'backtest' && (!window.__STOCKDASH_BACKTEST_ENGINE__ || window.__STOCKDASH_BACKTEST_ENGINE__.__isStub)) {
+      loadBacktest().then(() => {
+        if (!suppressBtViewRedispatch && !$('#view-backtest')?.hidden) {
+          window.dispatchEvent(new CustomEvent('stockdash:view', { detail: { view: 'backtest' } }));
+        }
+      }).catch(() => {});
+    }
+  });
+
+  // ---------------- 更新循環（自適應頻率＋背景暫停） ----------------
+  function isAnyMarketOpen(now = Date.now()) {
+    if (futSessionOpen('TXF_D', now) || futSessionOpen('TXF_N', now)) return true;
+    if (us235Session(now).live) return true;
+    for (const q of Object.values(state.quotes)) {
+      if (q?.session && now >= q.session.start && now < q.session.end) return true;
+    }
+    return false;
+  }
+
   let busy = false;
+  let pollTimer = 0;
+  let statusTimer = 0;
+
   async function refreshLive() {
     const tasks = [
       loadTwseLive().then((c) => { state.liveOk = true; return c; }).catch(() => false),
       loadYahooLive().then((c) => { state.liveOk = true; return c; }).catch(() => false),
     ];
     const res = await Promise.all(tasks);
-    const anyOk = res.some(Boolean);
+    const anyChanged = res.some(Boolean);
     if (state.liveOk) state.liveAt = Date.now();
-    return anyOk;
+    return anyChanged;
   }
 
   async function refreshAll(manual = false) {
@@ -2213,15 +2735,50 @@
     const btn = $('#btn-refresh');
     btn.classList.add('spin');
     try {
-      await Promise.allSettled([
-        loadSnapshot().catch((e) => console.warn('snapshot', e)),
-        refreshLive().catch((e) => console.warn('live', e)),
+      const [snapRes, liveRes] = await Promise.allSettled([
+        loadSnapshot().catch((e) => { console.warn('snapshot', e); return false; }),
+        refreshLive().catch((e) => { console.warn('live', e); return false; }),
       ]);
-      renderAll();
+      const changed = Boolean(manual)
+        || (snapRes.status === 'fulfilled' && Boolean(snapRes.value))
+        || (liveRes.status === 'fulfilled' && Boolean(liveRes.value));
+      renderAll(changed);
     } finally {
       busy = false;
       btn.classList.remove('spin');
     }
+  }
+
+  function clearTimers() {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = 0; }
+    if (statusTimer) { clearInterval(statusTimer); statusTimer = 0; }
+  }
+
+  function schedulePoll() {
+    if (pollTimer) clearTimeout(pollTimer);
+    if (document.hidden) return;
+    const delay = isAnyMarketOpen() ? POLL_OPEN_INTERVAL : POLL_CLOSED_INTERVAL;
+    pollTimer = setTimeout(async () => {
+      if (document.hidden) return;
+      if (!busy) {
+        try {
+          const [snapRes, liveRes] = await Promise.allSettled([
+            loadSnapshot().catch(() => false),
+            refreshLive().catch(() => false),
+          ]);
+          const changed = (snapRes.status === 'fulfilled' && Boolean(snapRes.value))
+            || (liveRes.status === 'fulfilled' && Boolean(liveRes.value));
+          renderAll(changed);
+        } catch {}
+      }
+      schedulePoll();
+    }, delay);
+  }
+
+  function startStatusTicker() {
+    if (statusTimer) clearInterval(statusTimer);
+    if (document.hidden) return;
+    statusTimer = setInterval(renderStatus, 1_000);
   }
 
   // 啟動
@@ -2231,10 +2788,35 @@
     for (const q of Object.values(cache.quotes)) mergeQuote(q, { fromCache: true });
     state.snapshotAt = 0;
   }
-  renderAll();
-  refreshAll();
-  setInterval(() => !document.hidden && loadSnapshot().then(renderAll).catch(() => {}), SNAPSHOT_INTERVAL);
-  setInterval(() => !document.hidden && !busy && refreshLive().then(renderAll), LIVE_INTERVAL);
-  setInterval(renderStatus, 1_000); // 每 1 秒即時推進「X 秒前」計時，動態可見
-  document.addEventListener('visibilitychange', () => !document.hidden && refreshAll());
+  const histCache = loadHistoryCache();
+  if (histCache) {
+    attachHistoryMap(histCache.quotes);
+    state.historyHash = histCache.historyHash;
+  }
+  renderAll(true);
+  refreshAll().then(() => {
+    if (!document.hidden) {
+      schedulePoll();
+      startStatusTicker();
+    }
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      clearTimers();
+    } else {
+      startStatusTicker();
+      refreshAll().then(() => schedulePoll());
+    }
+  });
+
+  // 閒置時預先載入圖表元件與回測引擎，避免阻塞首屏互動
+  const prefetchExtras = () => {
+    loadLwc().catch(() => {});
+    loadBacktest().catch(() => {});
+  };
+  if (typeof window.requestIdleCallback === 'function') {
+    window.requestIdleCallback(prefetchExtras, { timeout: 3000 });
+  } else {
+    setTimeout(prefetchExtras, 2500);
+  }
 })();

@@ -3,11 +3,16 @@
 // Node 20+（內建 fetch）
 
 import { writeFile, readFile, mkdir } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 
 const SCHEMA_VERSION = 3;
 const SITE_URL = process.env.SITE_URL || 'https://johntsai0320.github.io/stock/';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36';
 const PRICE_INDEX_KEYS = new Set(['TWII', 'DJI', 'GSPC', 'IXIC', 'SOX', 'VIX', 'VIXTWN']);
+const TW_OFFSET_MS = 8 * 3600000;
+const WKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const pad2 = (n) => (n < 10 ? '0' + n : '' + n);
 
 // key, Yahoo symbol, 顯示名稱, 分組, TWSE MIS 代碼 / 美股 23/5 資產類別
 export const SYMBOLS = [
@@ -42,16 +47,68 @@ const moneyNum = (v) => {
 };
 const validVix = (v) => v != null && Number.isFinite(v) && v > 0 && Math.abs(v) < 9000;
 
-function dateInTz(ms, tz = 'UTC') {
-  return new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ms));
+const DTF_DATE_CACHE = new Map();
+const DTF_PARTS_CACHE = new Map();
+const ET_UTC_OFF_CACHE = new Map();
+const ET_WALL_OFF_CACHE = new Map();
+
+function getDateFmt(tz) {
+  let fmt = DTF_DATE_CACHE.get(tz);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' });
+    DTF_DATE_CACHE.set(tz, fmt);
+  }
+  return fmt;
 }
 
-function tzParts(ms, tz = 'UTC') {
-  const p = new Intl.DateTimeFormat('en-CA', {
-    timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, weekday: 'short',
-  }).formatToParts(new Date(ms)).reduce((a, x) => ((a[x.type] = x.value), a), {});
-  return { date: `${p.year}-${p.month}-${p.day}`, hh: +p.hour % 24, mm: +p.minute, ss: +p.second, wd: p.weekday };
+function getPartsFmt(tz) {
+  let fmt = DTF_PARTS_CACHE.get(tz);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, weekday: 'short',
+    });
+    DTF_PARTS_CACHE.set(tz, fmt);
+  }
+  return fmt;
+}
+
+function twDateFast(ms) {
+  const d = new Date(ms + TW_OFFSET_MS);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+}
+
+export function dateInTz(ms, tz = 'UTC') {
+  if (tz === 'Asia/Taipei') return twDateFast(ms);
+  return getDateFmt(tz).format(new Date(ms));
+}
+
+export function tzParts(ms, tz = 'UTC') {
+  if (tz === 'Asia/Taipei') {
+    const d = new Date(ms + TW_OFFSET_MS);
+    return {
+      date: `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`,
+      hh: d.getUTCHours(),
+      mm: d.getUTCMinutes(),
+      ss: d.getUTCSeconds(),
+      wd: WKDAYS[d.getUTCDay()],
+    };
+  }
+  const parts = getPartsFmt(tz).formatToParts(new Date(ms));
+  let y = '', mo = '', da = '', hh = '0', mm = '0', ss = '0', wd = '';
+  for (let i = 0; i < parts.length; i++) {
+    const x = parts[i];
+    switch (x.type) {
+      case 'year': y = x.value; break;
+      case 'month': mo = x.value; break;
+      case 'day': da = x.value; break;
+      case 'hour': hh = x.value; break;
+      case 'minute': mm = x.value; break;
+      case 'second': ss = x.value; break;
+      case 'weekday': wd = x.value; break;
+    }
+  }
+  return { date: `${y}-${mo}-${da}`, hh: +hh % 24, mm: +mm, ss: +ss, wd };
 }
 
 function addDaysIso(iso, delta) {
@@ -78,14 +135,32 @@ function us235Session(ms = Date.now()) {
 const usTradeDate = (ms) => us235Session(ms).tradeDate;
 
 function tzOffsetMs(utcMs, tz) {
+  if (tz === 'Asia/Taipei') return TW_OFFSET_MS;
+  if (tz === 'America/New_York') {
+    const hk = Math.floor(utcMs / 3600000);
+    let cached = ET_UTC_OFF_CACHE.get(hk);
+    if (cached !== undefined) return cached;
+    const p = tzParts(utcMs, tz);
+    const asUtc = Date.UTC(+p.date.slice(0, 4), +p.date.slice(5, 7) - 1, +p.date.slice(8, 10), p.hh, p.mm, p.ss);
+    cached = asUtc - Math.floor(utcMs / 1000) * 1000;
+    if (ET_UTC_OFF_CACHE.size > 4096) ET_UTC_OFF_CACHE.clear();
+    ET_UTC_OFF_CACHE.set(hk, cached);
+    return cached;
+  }
   const p = tzParts(utcMs, tz);
   const asUtc = Date.UTC(+p.date.slice(0, 4), +p.date.slice(5, 7) - 1, +p.date.slice(8, 10), p.hh, p.mm, p.ss);
   return asUtc - Math.floor(utcMs / 1000) * 1000;
 }
 
-function etWallMsToUtc(fakeUtcMs) {
-  const off1 = tzOffsetMs(fakeUtcMs, 'America/New_York');
-  const off2 = tzOffsetMs(fakeUtcMs - off1, 'America/New_York');
+export function etWallMsToUtc(fakeUtcMs) {
+  const hk = Math.floor(fakeUtcMs / 3600000);
+  let off2 = ET_WALL_OFF_CACHE.get(hk);
+  if (off2 === undefined) {
+    const off1 = tzOffsetMs(fakeUtcMs, 'America/New_York');
+    off2 = tzOffsetMs(fakeUtcMs - off1, 'America/New_York');
+    if (ET_WALL_OFF_CACHE.size > 4096) ET_WALL_OFF_CACHE.clear();
+    ET_WALL_OFF_CACHE.set(hk, off2);
+  }
   return fakeUtcMs - off2;
 }
 
@@ -105,19 +180,27 @@ function rocToIso(roc) {
 }
 
 async function fetchJSON(url, opts = {}, tries = 3) {
+  const { timeoutMs = 6000, ...fetchOpts } = opts;
   let err;
   for (let i = 0; i < tries; i++) {
     try {
       const res = await fetch(url, {
-        ...opts,
-        headers: { 'User-Agent': UA, Accept: 'application/json,text/plain,*/*', ...(opts.headers || {}) },
-        signal: AbortSignal.timeout(15000),
+        ...fetchOpts,
+        headers: { 'User-Agent': UA, Accept: 'application/json,text/plain,*/*', ...(fetchOpts.headers || {}) },
+        signal: AbortSignal.timeout(timeoutMs),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status} ${url}`);
+      if (!res.ok) {
+        const httpErr = new Error(`HTTP ${res.status} ${url}`);
+        if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404) {
+          httpErr.noRetry = true;
+        }
+        throw httpErr;
+      }
       return await res.json();
     } catch (e) {
       err = e;
-      await new Promise((r) => setTimeout(r, 800 * (i + 1)));
+      if (e?.noRetry || i >= tries - 1) break;
+      await new Promise((r) => setTimeout(r, 250 * (i + 1)));
     }
   }
   throw err;
@@ -317,16 +400,22 @@ function parseDaily(r) {
   return out;
 }
 
-async function fetchYahoo(def, prevQuote = null) {
+async function fetchYahoo(def, prevQuote = null, opts = {}) {
   const isUs235 = def.group === 'us';
+  const prevDaily = Array.isArray(prevQuote?.daily) ? prevQuote.daily : [];
+  const skipDaily = Boolean(opts.skipDaily && prevDaily.length >= 200);
   const [intra, daily, nq] = await Promise.all([
     yahooChart(def.y, '1d', '1m', isUs235).catch(() => yahooChart(def.y, '1d', '5m', isUs235)),
-    yahooChart(def.y, '2y', '1d').catch(() => yahooChart(def.y, '1y', '1d')).catch(() => null),
+    skipDaily
+      ? Promise.resolve(null)
+      : yahooChart(def.y, '2y', '1d').catch(() => yahooChart(def.y, '1y', '1d')).catch(() => null),
     isUs235 ? fetchNasdaqUs235(def).catch(() => null) : Promise.resolve(null),
   ]);
   const m = intra.meta;
   const tz = m.exchangeTimezoneName || 'UTC';
-  const dailyBars = daily ? parseDaily(daily) : [];
+  const dailyFetched = Boolean(daily);
+  if (dailyFetched && opts.onDailyFetched) opts.onDailyFetched();
+  const dailyBars = daily ? parseDaily(daily) : prevDaily;
   const regTimeMs = (m.regularMarketTime || 0) * 1000;
   const regDate = regTimeMs ? dateInTz(regTimeMs, tz) : null;
 
@@ -529,7 +618,7 @@ async function fetchTwseMis() {
 
 // ---------- 櫃買指數兩年日 K（Yahoo IX0043.TWO 日線僅 1 筆，改用 FinMind + 櫃買中心 OpenAPI）----------
 function twDateStr(ms) {
-  return new Date(ms + 8 * 3600000).toISOString().slice(0, 10);
+  return twDateFast(ms);
 }
 
 function twDayTs(dateStr) {
@@ -537,7 +626,7 @@ function twDayTs(dateStr) {
   return Date.UTC(y, m - 1, d, 5, 30, 0); // 13:30 Asia/Taipei
 }
 
-async function fetchTpexDaily(prevDaily = []) {
+async function fetchTpexDaily(prevDaily = [], opts = {}) {
   const byDate = new Map();
   const turnoverByDate = new Map();
   let latest = null;
@@ -550,10 +639,15 @@ async function fetchTpexDaily(prevDaily = []) {
   }
 
   const startDate = new Date(Date.now() - 750 * 86400000).toISOString().slice(0, 10);
+  const skipFm = Boolean(opts.skipFinmind && byDate.size >= 200);
+  const skipOpenApi = Boolean(opts.skipOpenApi);
   const [fmRes, tpexRes] = await Promise.allSettled([
-    fetchJSON(`https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockPrice&data_id=TPEx&start_date=${startDate}`, {}, 2),
-    fetchJSON('https://www.tpex.org.tw/openapi/v1/tpex_index', { headers: { Referer: 'https://www.tpex.org.tw/' } }, 2),
+    skipFm ? Promise.resolve(null) : fetchJSON(`https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockPrice&data_id=TPEx&start_date=${startDate}`, {}, 2),
+    skipOpenApi ? Promise.resolve(null) : fetchJSON('https://www.tpex.org.tw/openapi/v1/tpex_index', { headers: { Referer: 'https://www.tpex.org.tw/' } }, 2),
   ]);
+  if (!skipFm && fmRes.status === 'fulfilled' && Array.isArray(fmRes.value?.data) && fmRes.value.data.length && opts.onFinmindFetched) {
+    opts.onFinmindFetched();
+  }
 
   if (fmRes.status === 'fulfilled' && Array.isArray(fmRes.value?.data)) {
     for (const row of fmRes.value.data) {
@@ -687,7 +781,7 @@ function vixDayTs(dateStr) {
   return Date.UTC(y, m - 1, d, 5, 45, 0); // 13:45 Asia/Taipei 收盤揭示
 }
 
-async function fetchTaiwanVix(prevQuote = null) {
+async function fetchTaiwanVix(prevQuote = null, opts = {}) {
   const byDate = new Map();
   if (Array.isArray(prevQuote?.daily)) {
     for (const r of prevQuote.daily) {
@@ -700,54 +794,59 @@ async function fetchTaiwanVix(prevQuote = null) {
     }
   }
 
-  // 1) 官方歷史日收盤（前 3 個月＋當月 YYYYMMnew.txt，累進合併保留長期資料）
-  let files = [];
-  try {
-    const res = await fetch('https://www.taifex.com.tw/cht/7/vixDaily3MNew', {
-      headers: { 'User-Agent': UA },
-      signal: AbortSignal.timeout(10000),
-    });
-    if (res.ok) {
-      const html = await res.text();
-      files = [...new Set([...html.matchAll(/log2data\/(\d{6}new\.txt)/g)].map((m) => m[1]))];
-    }
-  } catch {}
-  if (!files.length) {
-    const nowTpe = new Date(Date.now() + 8 * 3600000);
-    for (let k = 0; k < 4; k++) {
-      const d = new Date(Date.UTC(nowTpe.getUTCFullYear(), nowTpe.getUTCMonth() - k, 1));
-      files.push(`${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}new.txt`);
-    }
-  }
-
-  const dailyResults = await Promise.allSettled(
-    files.map((f) =>
-      fetch(`https://www.taifex.com.tw/file/taifex/Dailydownload/vix/log2data/${f}`, {
-        headers: { 'User-Agent': UA, Referer: 'https://www.taifex.com.tw/cht/7/vixDaily3MNew' },
-        signal: AbortSignal.timeout(10000),
-      }).then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))
-    )
-  );
-  for (const res of dailyResults) {
-    if (res.status !== 'fulfilled') continue;
-    for (const rawLine of res.value.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!/^\d{8}\b/.test(line)) continue;
-      const cols = line.split(/\s+/);
-      const rawDate = cols[0];
-      const closeVal = num(cols[2]) ?? num(cols[3]);
-      if (!validVix(closeVal)) continue;
-      const iso = `${rawDate.slice(0, 4)}-${rawDate.slice(4, 6)}-${rawDate.slice(6, 8)}`;
-      const c = +closeVal.toFixed(2);
-      const ex = byDate.get(iso);
-      if (ex && (ex[2] > ex[3] || ex[1] !== ex[4])) {
-        const h = validVix(ex[2]) ? +Math.max(ex[2], c).toFixed(2) : +Math.max(ex[1], c).toFixed(2);
-        const l = validVix(ex[3]) ? +Math.min(ex[3], c).toFixed(2) : +Math.min(ex[1], c).toFixed(2);
-        byDate.set(iso, [ex[0] || vixDayTs(iso), ex[1], h, l, c, 0]);
-      } else {
-        byDate.set(iso, [vixDayTs(iso), c, c, c, c, 0]);
+  // 1) 官方歷史日收盤（前 3 個月＋當月 YYYYMMnew.txt，累進合併保留長期資料；TTL 內跳過重複抓取）
+  if (!opts.skipDailyFiles || byDate.size < 20) {
+    let files = [];
+    try {
+      const res = await fetch('https://www.taifex.com.tw/cht/7/vixDaily3MNew', {
+        headers: { 'User-Agent': UA },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (res.ok) {
+        const html = await res.text();
+        files = [...new Set([...html.matchAll(/log2data\/(\d{6}new\.txt)/g)].map((m) => m[1]))];
+      }
+    } catch {}
+    if (!files.length) {
+      const nowTpe = new Date(Date.now() + TW_OFFSET_MS);
+      for (let k = 0; k < 4; k++) {
+        const d = new Date(Date.UTC(nowTpe.getUTCFullYear(), nowTpe.getUTCMonth() - k, 1));
+        files.push(`${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}new.txt`);
       }
     }
+
+    const dailyResults = await Promise.allSettled(
+      files.map((f) =>
+        fetch(`https://www.taifex.com.tw/file/taifex/Dailydownload/vix/log2data/${f}`, {
+          headers: { 'User-Agent': UA, Referer: 'https://www.taifex.com.tw/cht/7/vixDaily3MNew' },
+          signal: AbortSignal.timeout(6000),
+        }).then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      )
+    );
+    let anyDailyOk = false;
+    for (const res of dailyResults) {
+      if (res.status !== 'fulfilled') continue;
+      anyDailyOk = true;
+      for (const rawLine of res.value.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!/^\d{8}\b/.test(line)) continue;
+        const cols = line.split(/\s+/);
+        const rawDate = cols[0];
+        const closeVal = num(cols[2]) ?? num(cols[3]);
+        if (!validVix(closeVal)) continue;
+        const iso = `${rawDate.slice(0, 4)}-${rawDate.slice(4, 6)}-${rawDate.slice(6, 8)}`;
+        const c = +closeVal.toFixed(2);
+        const ex = byDate.get(iso);
+        if (ex && (ex[2] > ex[3] || ex[1] !== ex[4])) {
+          const h = validVix(ex[2]) ? +Math.max(ex[2], c).toFixed(2) : +Math.max(ex[1], c).toFixed(2);
+          const l = validVix(ex[3]) ? +Math.min(ex[3], c).toFixed(2) : +Math.min(ex[1], c).toFixed(2);
+          byDate.set(iso, [ex[0] || vixDayTs(iso), ex[1], h, l, c, 0]);
+        } else {
+          byDate.set(iso, [vixDayTs(iso), c, c, c, c, 0]);
+        }
+      }
+    }
+    if (anyDailyOk && opts.onDailyFetched) opts.onDailyFetched();
   }
 
   // 2) 即時行情與盤中走勢（期交所 MIS getQuoteListVIX + getChartDataTick）
@@ -1132,7 +1231,7 @@ async function fetchTwseInst(prevInst = null) {
 async function resolveTaifexEndFmt(viewUrl) {
   let endFmt = twDateStr(Date.now()).replace(/-/g, '/');
   try {
-    const res = await fetch(viewUrl, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(8000) });
+    const res = await fetch(viewUrl, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(6000) });
     if (res.ok) {
       const html = await res.text();
       const m = html.match(/id="lastDate"[^>]*value="(\d{4}-\d{2}-\d{2})/);
@@ -1158,7 +1257,7 @@ async function fetchTaifexForeignOi() {
         Referer: viewUrl,
       },
       body: `queryStartDate=${startFmt}&queryEndDate=${endFmt}&commodityId=TXF`,
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(6000),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const txt = new TextDecoder('big5').decode(await res.arrayBuffer());
@@ -1371,7 +1470,7 @@ async function fetchTaifexOptionOi() {
         Referer: viewUrl,
       },
       body: `queryStartDate=${startFmt}&queryEndDate=${endFmt}&commodityId=TXO`,
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(6000),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const txt = new TextDecoder('big5').decode(await res.arrayBuffer());
@@ -1673,90 +1772,341 @@ async function fetchTwseStockDay(stockNo) {
   };
 }
 
-async function loadPrevious() {
-  const [remoteRes, localRes] = await Promise.allSettled([
-    fetchJSON(`${SITE_URL.replace(/\/?$/, '/')}data.json?_=${Date.now()}`, {}, 1),
-    readFile('site/data.json', 'utf8').then((s) => JSON.parse(s)),
+function normalizeIsoDate(raw) {
+  const s = String(raw || '').trim();
+  if (/^\d{8}$/.test(s)) return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  return '';
+}
+
+function shouldFetchPostMarket(prevItem, syncedAt, nowMs, twNow, opts = {}) {
+  const {
+    minPublishMin = 14 * 60 + 50,
+    maxPublishMin = 17 * 60,
+    windowRetryMs = 10 * 60 * 1000,
+    afterWindowRetryMs = 30 * 60 * 1000,
+    preWindowTtlMs = 60 * 60 * 1000,
+    freshTtlMs = 6 * 3600 * 1000,
+    staleRetryMs = 15 * 60 * 1000,
+    prevDateOverride = null,
+  } = opts;
+  if (!prevItem || !syncedAt) return true;
+  if (prevItem.stale) return nowMs - syncedAt > staleRetryMs;
+  const isTwWeekday = twNow.wd !== 'Sat' && twNow.wd !== 'Sun';
+  const twMin = twNow.hh * 60 + twNow.mm;
+  const prevDate = normalizeIsoDate(prevDateOverride ?? prevItem.date);
+  if (!isTwWeekday || (prevDate && prevDate >= twNow.date)) {
+    return nowMs - syncedAt > freshTtlMs;
+  }
+  if (twMin < minPublishMin) {
+    return nowMs - syncedAt > preWindowTtlMs;
+  }
+  const retryMs = twMin <= maxPublishMin ? windowRetryMs : afterWindowRetryMs;
+  return nowMs - syncedAt > retryMs;
+}
+
+export function compactIntraday(arr, maxPts = 180) {
+  if (!Array.isArray(arr) || arr.length <= maxPts || maxPts < 4) return arr;
+  const len = arr.length;
+  const buckets = Math.floor((maxPts - 2) / 2);
+  const interior = len - 2;
+  const out = [arr[0]];
+  for (let b = 0; b < buckets; b++) {
+    const start = 1 + Math.floor((b * interior) / buckets);
+    const end = 1 + Math.floor(((b + 1) * interior) / buckets);
+    if (start >= end) continue;
+    let minIdx = start;
+    let maxIdx = start;
+    let minVal = arr[start][1];
+    let maxVal = minVal;
+    for (let i = start + 1; i < end; i++) {
+      const v = arr[i][1];
+      if (v < minVal) { minVal = v; minIdx = i; }
+      if (v > maxVal) { maxVal = v; maxIdx = i; }
+    }
+    if (minIdx === maxIdx) {
+      out.push(arr[minIdx]);
+    } else if (minIdx < maxIdx) {
+      out.push(arr[minIdx], arr[maxIdx]);
+    } else {
+      out.push(arr[maxIdx], arr[minIdx]);
+    }
+  }
+  out.push(arr[len - 1]);
+  return out;
+}
+
+export function computeDataHash(liveQuotes, historyHash) {
+  const canonical = {};
+  for (const k of Object.keys(liveQuotes).sort()) {
+    const q = liveQuotes[k];
+    if (!q || typeof q !== 'object') continue;
+    if (q.group === 'twchip') {
+      const { time, ...rest } = q;
+      canonical[k] = rest;
+    } else {
+      canonical[k] = q;
+    }
+  }
+  return createHash('sha1').update(historyHash + '|' + JSON.stringify(canonical)).digest('hex').slice(0, 12);
+}
+
+export async function splitGooayeFiles(siteDir = 'site') {
+  const srcPath = `${siteDir}/gooaye-data.json`;
+  let raw;
+  try {
+    raw = await readFile(srcPath, 'utf8');
+  } catch (e) {
+    if (e?.code === 'ENOENT') return null;
+    throw e;
+  }
+  const parsed = JSON.parse(raw);
+  const { episodes, ...metaObj } = parsed;
+  const metaJson = JSON.stringify(metaObj);
+  const episodesJson = JSON.stringify(Array.isArray(episodes) ? episodes : []);
+  await Promise.all([
+    writeFile(`${siteDir}/gooaye-meta.json`, metaJson),
+    writeFile(`${siteDir}/gooaye-episodes.json`, episodesJson),
   ]);
-  const candidates = [remoteRes, localRes]
-    .filter((r) => r.status === 'fulfilled' && r.value?.version === SCHEMA_VERSION && r.value?.quotes)
-    .map((r) => r.value)
-    .sort((a, b) => (b.generatedAt || 0) - (a.generatedAt || 0));
-  return candidates[0] || null;
+  return { metaBytes: Buffer.byteLength(metaJson), episodesBytes: Buffer.byteLength(episodesJson) };
+}
+
+export async function emitSplitOutputs(data, { siteDir = 'site', writeFull = true } = {}) {
+  const quotes = data.quotes || {};
+  const historyQuotes = {};
+  const liveQuotes = {};
+  for (const k of Object.keys(quotes)) {
+    const q = quotes[k];
+    if (!q || typeof q !== 'object') continue;
+    const { daily, history, ...rest } = q;
+    if (daily !== undefined || history !== undefined) {
+      const hEntry = {};
+      if (daily !== undefined) hEntry.daily = daily;
+      if (history !== undefined) hEntry.history = history;
+      historyQuotes[k] = hEntry;
+    }
+    if (Array.isArray(rest.intraday)) {
+      rest.intraday = compactIntraday(rest.intraday, 180);
+    }
+    liveQuotes[k] = rest;
+  }
+
+  const historyPayload = { version: data.version ?? SCHEMA_VERSION, generatedAt: data.generatedAt, quotes: historyQuotes };
+  const historyHash = createHash('sha1').update(JSON.stringify(historyQuotes)).digest('hex').slice(0, 12);
+  historyPayload.historyHash = historyHash;
+  const dataHash = computeDataHash(liveQuotes, historyHash);
+  const livePayload = {
+    version: data.version ?? SCHEMA_VERSION,
+    generatedAt: data.generatedAt,
+    historyHash,
+    dataHash,
+    quotes: liveQuotes,
+  };
+  const fullPayload = {
+    ...data,
+    historyHash,
+    dataHash,
+  };
+
+  await mkdir(siteDir, { recursive: true });
+  const writes = [
+    writeFile(`${siteDir}/live.json`, JSON.stringify(livePayload)),
+    writeFile(`${siteDir}/history.json`, JSON.stringify(historyPayload)),
+  ];
+  if (writeFull) {
+    writes.push(writeFile(`${siteDir}/data.json`, JSON.stringify(fullPayload)));
+  }
+  await Promise.all(writes);
+  const gooayeSplit = await splitGooayeFiles(siteDir);
+  return { historyHash, dataHash, gooayeSplit };
+}
+
+async function loadPrevious() {
+  try {
+    const local = JSON.parse(await readFile('site/data.json', 'utf8'));
+    if (local?.version === SCHEMA_VERSION && local?.quotes) return local;
+  } catch {}
+  try {
+    const remote = await fetchJSON(`${SITE_URL.replace(/\/?$/, '/')}data.json?_=${Date.now()}`, {}, 1);
+    if (remote?.version === SCHEMA_VERSION && remote?.quotes) return remote;
+  } catch {}
+  return null;
 }
 
 async function main() {
+  const nowMs = Date.now();
+  const twNow = tzParts(nowMs, 'Asia/Taipei');
   const prev = await loadPrevious();
+  const prevQuotes = prev?.version === SCHEMA_VERSION && prev?.quotes ? prev.quotes : {};
+  const prevSync = prev?.syncMeta || {};
+  const syncMeta = {
+    daily: { ...(prevSync.daily || {}) },
+    chips: { ...(prevSync.chips || {}) },
+    fmtqik: prevSync.fmtqik || 0,
+    stockDay: { ...(prevSync.stockDay || {}) },
+    tpexDaily: prevSync.tpexDaily || 0,
+    tpexOpenApi: prevSync.tpexOpenApi || 0,
+    vixDaily: prevSync.vixDaily || 0,
+  };
   const quotes = {};
   const errors = [];
 
-  const [results, indexProxiesRes] = await Promise.all([
-    Promise.allSettled(
-      SYMBOLS.map((def) => fetchYahoo(def, prev?.version === SCHEMA_VERSION ? prev.quotes?.[def.key] : null))
-    ),
+  const DAILY_TTL_MS = 6 * 3600 * 1000;
+  const oldTpex = prevQuotes.TPEX || null;
+  const oldVixTwn = prevQuotes.VIXTWN || null;
+  const oldFmtqik = prevSync.fmtqik ? { date: prevQuotes.TWII?.time ? twDateStr(prevQuotes.TWII.time) : '', stale: false } : null;
+  const oldSd2330 = prevSync.stockDay?.['2330'] ? { date: prevQuotes['2330']?.time ? twDateStr(prevQuotes['2330'].time) : '', stale: false } : null;
+  const oldSd0050 = prevSync.stockDay?.['0050'] ? { date: prevQuotes['0050']?.time ? twDateStr(prevQuotes['0050'].time) : '', stale: false } : null;
+
+  const needTpexFm = !(Array.isArray(oldTpex?.daily) && oldTpex.daily.length >= 200 && syncMeta.tpexDaily && nowMs - syncMeta.tpexDaily < DAILY_TTL_MS);
+  const needTpexOpenApi = shouldFetchPostMarket(oldTpex, syncMeta.tpexOpenApi, nowMs, twNow, {
+    minPublishMin: 14 * 60 + 30,
+    maxPublishMin: 17 * 60,
+    prevDateOverride: oldTpex?.time ? twDateStr(oldTpex.time) : '',
+  });
+  const needVixDaily = !(Array.isArray(oldVixTwn?.daily) && oldVixTwn.daily.length >= 20 && syncMeta.vixDaily && nowMs - syncMeta.vixDaily < DAILY_TTL_MS);
+  const needFmtqik = shouldFetchPostMarket(oldFmtqik, syncMeta.fmtqik, nowMs, twNow, {
+    minPublishMin: 14 * 60 + 30,
+    maxPublishMin: 17 * 60,
+  });
+  const needSd2330 = shouldFetchPostMarket(oldSd2330, syncMeta.stockDay['2330'] || 0, nowMs, twNow, {
+    minPublishMin: 14 * 60 + 30,
+    maxPublishMin: 17 * 60,
+  });
+  const needSd0050 = shouldFetchPostMarket(oldSd0050, syncMeta.stockDay['0050'] || 0, nowMs, twNow, {
+    minPublishMin: 14 * 60 + 30,
+    maxPublishMin: 17 * 60,
+  });
+
+  const chipSpecs = [
+    ['MARGIN', fetchTwseMargin, 'TWSE Margin', { minPublishMin: 20 * 60, maxPublishMin: 23 * 60 }],
+    ['INST', fetchTwseInst, 'TWSE Inst', { minPublishMin: 14 * 60 + 50, maxPublishMin: 17 * 60 }],
+    ['FUT_OI', fetchTaifexForeignOi, 'TAIFEX Foreign OI', { minPublishMin: 14 * 60 + 50, maxPublishMin: 17 * 60 }],
+    ['OPT_OI', fetchTaifexOptionOi, 'TAIFEX Option OI', { minPublishMin: 14 * 60 + 50, maxPublishMin: 17 * 60 }],
+  ];
+  const chipNeed = chipSpecs.map(([key, , , gate]) =>
+    shouldFetchPostMarket(prevQuotes[key], syncMeta.chips[key] || 0, nowMs, twNow, gate)
+  );
+
+  // 平行執行所有獨立的資料抓取工作
+  const yahooPromise = Promise.allSettled(
+    SYMBOLS.map((def) => {
+      const old = prevQuotes[def.key] || null;
+      const lastDaily = syncMeta.daily[def.key] || 0;
+      const skipDaily = Boolean(lastDaily && nowMs - lastDaily < DAILY_TTL_MS && Array.isArray(old?.daily) && old.daily.length >= 200);
+      return fetchYahoo(def, old, {
+        skipDaily,
+        onDailyFetched: () => { syncMeta.daily[def.key] = nowMs; },
+      });
+    })
+  );
+  const [
+    yahooResults,
+    indexProxiesRes,
+    tpexRes,
+    fgiRes,
+    vixTwnRes,
+    misRes,
+    txf0Res,
+    txf1Res,
+    fmtqikRes,
+    sd2330Res,
+    sd0050Res,
+    ...chipResults
+  ] = await Promise.all([
+    yahooPromise,
     fetchIndexProxies().catch((e) => {
       errors.push(`IndexProxies: ${e.message}`);
       return {};
     }),
+    needTpexFm || needTpexOpenApi
+      ? fetchTpexDaily(oldTpex?.daily, {
+          skipFinmind: !needTpexFm,
+          skipOpenApi: !needTpexOpenApi,
+          onFinmindFetched: () => { syncMeta.tpexDaily = nowMs; },
+        }).then((v) => {
+          if (needTpexOpenApi && v.latest) syncMeta.tpexOpenApi = nowMs;
+          return { status: 'fulfilled', value: v };
+        }).catch((e) => ({ status: 'rejected', reason: e }))
+      : Promise.resolve({ status: 'fulfilled', value: { bars: oldTpex?.daily || [], latest: null, turnoverByDate: new Map() } }),
+    fetchCnnFearGreed().then((v) => ({ status: 'fulfilled', value: v }), (e) => ({ status: 'rejected', reason: e })),
+    fetchTaiwanVix(oldVixTwn, {
+      skipDailyFiles: !needVixDaily,
+      onDailyFetched: () => { syncMeta.vixDaily = nowMs; },
+    }).then((v) => ({ status: 'fulfilled', value: v }), (e) => ({ status: 'rejected', reason: e })),
+    fetchTwseMis().then((v) => ({ status: 'fulfilled', value: v }), (e) => ({ status: 'rejected', reason: e })),
+    fetchTaifex(0).then((v) => ({ status: 'fulfilled', value: v }), (e) => ({ status: 'rejected', reason: e })),
+    fetchTaifex(1).then((v) => ({ status: 'fulfilled', value: v }), (e) => ({ status: 'rejected', reason: e })),
+    needFmtqik
+      ? fetchTwseFmtqik().then((v) => ({ status: 'fulfilled', value: v }), (e) => ({ status: 'rejected', reason: e }))
+      : Promise.resolve({ status: 'fulfilled', value: null }),
+    needSd2330
+      ? fetchTwseStockDay('2330').then((v) => ({ status: 'fulfilled', value: v }), (e) => ({ status: 'rejected', reason: e }))
+      : Promise.resolve({ status: 'fulfilled', value: null }),
+    needSd0050
+      ? fetchTwseStockDay('0050').then((v) => ({ status: 'fulfilled', value: v }), (e) => ({ status: 'rejected', reason: e }))
+      : Promise.resolve({ status: 'fulfilled', value: null }),
+    ...chipSpecs.map(([key, fn], idx) =>
+      chipNeed[idx]
+        ? fn(prevQuotes[key] || null).then((v) => ({ status: 'fulfilled', value: v }), (e) => ({ status: 'rejected', reason: e }))
+        : Promise.resolve({ status: 'skipped', value: prevQuotes[key] || null })
+    ),
   ]);
-  results.forEach((r, i) => {
+
+  yahooResults.forEach((r, i) => {
     if (r.status === 'fulfilled') quotes[SYMBOLS[i].key] = r.value;
     else {
       errors.push(`${SYMBOLS[i].y}: ${r.reason?.message}`);
-      // 抓不到時沿用上一版（並標記 stale），避免畫面空白
-      const old = prev?.version === SCHEMA_VERSION ? prev.quotes?.[SYMBOLS[i].key] : null;
+      const old = prevQuotes[SYMBOLS[i].key] || null;
       if (old) quotes[SYMBOLS[i].key] = { ...old, stale: true };
     }
   });
   for (const idxKey of Object.keys(INDEX_PROXY_DEFS)) {
     if (!quotes[idxKey]) continue;
-    const oldPx = prev?.version === SCHEMA_VERSION ? prev.quotes?.[idxKey]?.proxies : null;
+    const oldPx = prevQuotes[idxKey]?.proxies || null;
     const newPx = indexProxiesRes?.[idxKey];
     if (newPx || oldPx) {
       quotes[idxKey].proxies = { ...(oldPx || {}), ...(newPx || {}) };
     }
   }
 
-  // 櫃買指數兩年日 K + 最新官方開高低收（FinMind + 櫃買中心 OpenAPI）
+  // 櫃買指數兩年日 K + 最新官方開高低收
   let tpexInfo = { bars: [], latest: null, turnoverByDate: new Map() };
-  try {
-    const oldTpex = prev?.version === SCHEMA_VERSION ? prev.quotes?.TPEX : null;
-    if (!quotes.TPEX) {
-      quotes.TPEX = {
-        key: 'TPEX', name: '台灣櫃買指數', symbol: 'IX0043.TWO', group: 'tw',
-        currency: 'TWD', price: null, prevClose: null, open: null, high: null, low: null,
-        volume: null, time: 0, session: null, tz: 'Asia/Taipei', source: 'FinMind',
-        intraday: [], daily: [],
-      };
-    }
-    tpexInfo = await fetchTpexDaily(oldTpex?.daily);
+  if (!quotes.TPEX) {
+    quotes.TPEX = {
+      key: 'TPEX', name: '台灣櫃買指數', symbol: 'IX0043.TWO', group: 'tw',
+      currency: 'TWD', price: null, prevClose: null, open: null, high: null, low: null,
+      volume: null, time: 0, session: null, tz: 'Asia/Taipei', source: 'FinMind',
+      intraday: [], daily: [],
+    };
+  }
+  if (tpexRes.status === 'fulfilled') {
+    tpexInfo = tpexRes.value;
     if (tpexInfo.bars.length) quotes.TPEX.daily = tpexInfo.bars;
-  } catch (e) {
-    errors.push(`TPEX daily: ${e.message}`);
+  } else {
+    errors.push(`TPEX daily: ${tpexRes.reason?.message}`);
   }
 
   // CNN 恐慌貪婪指數
-  try {
-    quotes.FGI = await fetchCnnFearGreed();
-  } catch (e) {
-    errors.push(`CNN FGI: ${e.message}`);
-    const old = prev?.version === SCHEMA_VERSION ? prev.quotes?.FGI : null;
+  if (fgiRes.status === 'fulfilled') {
+    quotes.FGI = fgiRes.value;
+  } else {
+    errors.push(`CNN FGI: ${fgiRes.reason?.message}`);
+    const old = prevQuotes.FGI || null;
     if (old) quotes.FGI = { ...old, stale: true };
   }
 
   // 台股恐慌指數（臺指選擇權波動率指數 VIXTWN）
-  try {
-    const oldVixTwn = prev?.version === SCHEMA_VERSION ? prev.quotes?.VIXTWN : null;
-    quotes.VIXTWN = await fetchTaiwanVix(oldVixTwn);
-  } catch (e) {
-    errors.push(`TAIFEX VIXTWN: ${e.message}`);
-    const old = prev?.version === SCHEMA_VERSION ? prev.quotes?.VIXTWN : null;
-    if (old) quotes.VIXTWN = { ...old, stale: true };
+  if (vixTwnRes.status === 'fulfilled') {
+    quotes.VIXTWN = vixTwnRes.value;
+  } else {
+    errors.push(`TAIFEX VIXTWN: ${vixTwnRes.reason?.message}`);
+    if (oldVixTwn) quotes.VIXTWN = { ...oldVixTwn, stale: true };
   }
 
   // 證交所 MIS 覆寫（即時真實報價），優先於延遲的 Yahoo
-  try {
-    const mis = await fetchTwseMis();
+  if (misRes.status === 'fulfilled') {
+    const mis = misRes.value;
     for (const [k, v] of Object.entries(mis)) {
       const q = quotes[k];
       if (!q) continue;
@@ -1774,7 +2124,7 @@ async function main() {
         q.source = '證交所 MIS';
         q.stale = false;
         if (Array.isArray(q.intraday) && v.time) {
-          const old = prev?.version === SCHEMA_VERSION ? prev.quotes?.[k] : null;
+          const old = prevQuotes[k] || null;
           const sameDayYahoo = q.intraday.filter((p) => Array.isArray(p) && p[1] != null && (!vDate || twDateStr(p[0]) === vDate));
           const yLast = sameDayYahoo.length ? sameDayYahoo[sameDayYahoo.length - 1][0] : 0;
           const mergedMap = new Map(sameDayYahoo.map((p) => [p[0], p]));
@@ -1790,42 +2140,39 @@ async function main() {
         }
       }
     }
-  } catch (e) {
-    errors.push(`TWSE MIS: ${e.message}`);
+  } else {
+    errors.push(`TWSE MIS: ${misRes.reason?.message}`);
   }
 
   let txfSpot = null;
-  for (const mt of [0, 1]) {
-    try {
-      const { quote: f, spot } = await fetchTaifex(mt);
+  for (const [mt, res] of [[0, txf0Res], [1, txf1Res]]) {
+    if (res.status === 'fulfilled') {
+      const { quote: f, spot } = res.value;
       if (spot) txfSpot = spot;
-      // 累積期貨盤中走勢（從上一版 data.json 接續，換交易時段就重置）
-      const old = prev?.version === SCHEMA_VERSION ? prev.quotes?.[f.key] : null;
+      const old = prevQuotes[f.key] || null;
       let series = old && old.sessionDate === f.sessionDate && old.symbol === f.symbol ? old.intraday || [] : [];
       if (f.price != null && f.time && (!series.length || series[series.length - 1][0] < f.time)) {
         series = [...series, [f.time, f.price]];
       }
       f.intraday = series.slice(-600);
       quotes[f.key] = f;
-    } catch (e) {
-      errors.push(`TAIFEX ${mt}: ${e.message}`);
+    } else {
+      errors.push(`TAIFEX ${mt}: ${res.reason?.message}`);
       const k = mt ? 'TXF_N' : 'TXF_D';
-      const old = prev?.version === SCHEMA_VERSION ? prev.quotes?.[k] : null;
+      const old = prevQuotes[k] || null;
       if (old) quotes[k] = { ...old, stale: true };
     }
   }
 
-  // 台股官方交叉校準：當證交所 MIS 盤後 503 或個股盤後定價/零股總量差異時，以期交所 TXF-S、證交所 FMTQIK / STOCK_DAY 與櫃買 OpenAPI 校準
-  const [fmtqikRes, sd2330Res, sd0050Res] = await Promise.allSettled([
-    fetchTwseFmtqik(),
-    fetchTwseStockDay('2330'),
-    fetchTwseStockDay('0050'),
-  ]);
+  // 台股官方交叉校準
   const fmtqik = fmtqikRes.status === 'fulfilled' ? fmtqikRes.value : null;
+  if (needFmtqik && fmtqikRes.status === 'fulfilled') syncMeta.fmtqik = nowMs;
   const stockDays = {
     2330: sd2330Res.status === 'fulfilled' ? sd2330Res.value : null,
     '0050': sd0050Res.status === 'fulfilled' ? sd0050Res.value : null,
   };
+  if (needSd2330 && sd2330Res.status === 'fulfilled') syncMeta.stockDay['2330'] = nowMs;
+  if (needSd0050 && sd0050Res.status === 'fulfilled') syncMeta.stockDay['0050'] = nowMs;
 
   if (quotes.TWII) {
     const q = quotes.TWII;
@@ -1896,7 +2243,6 @@ async function main() {
     if (!q || !sd) continue;
     const qDate = q.time ? twDateStr(q.time) : null;
     if (qDate === sd.date) {
-      // 以證交所 STOCK_DAY 官方總成交股數（含盤後零股與定價交易）補強 MIS 盤中股數
       if (sd.volume != null && sd.volume > 0) q.volume = Math.max(q.volume ?? 0, sd.volume);
       if (sd.turnoverYi != null) q.turnoverYi = sd.turnoverYi;
       if (!q.source?.includes('證交所 MIS')) {
@@ -1921,16 +2267,16 @@ async function main() {
     }
   }
 
-  // 證交所融資餘額、外資買賣超、期交所外資期貨多空淨口數 & 選擇權多空總數淨額（盤後更新；盤中沿用前一交易日快照）
-  for (const [key, fn, label] of [
-    ['MARGIN', fetchTwseMargin, 'TWSE Margin'],
-    ['INST', fetchTwseInst, 'TWSE Inst'],
-    ['FUT_OI', fetchTaifexForeignOi, 'TAIFEX Foreign OI'],
-    ['OPT_OI', fetchTaifexOptionOi, 'TAIFEX Option OI'],
-  ]) {
-    const old = prev?.version === SCHEMA_VERSION ? prev.quotes?.[key] : null;
-    try {
-      const item = await fn(old);
+  // 證交所融資餘額、外資買賣超、期交所外資期貨多空淨口數 & 選擇權多空總數淨額
+  chipSpecs.forEach(([key, , label], idx) => {
+    const old = prevQuotes[key] || null;
+    const res = chipResults[idx];
+    if (res.status === 'skipped') {
+      if (old) quotes[key] = old;
+      return;
+    }
+    if (res.status === 'fulfilled') {
+      const item = res.value;
       if (!Array.isArray(item.history) || !item.history.length) {
         const prevHist = Array.isArray(old?.history) ? old.history : [];
         const entry = key === 'MARGIN'
@@ -1944,16 +2290,19 @@ async function main() {
         item.history = [...filtered, entry].slice(-30);
       }
       quotes[key] = item;
-    } catch (e) {
-      errors.push(`${label}: ${e.message}`);
+      syncMeta.chips[key] = nowMs;
+    } else {
+      errors.push(`${label}: ${res.reason?.message}`);
       if (old) quotes[key] = { ...old, stale: true };
     }
-  }
+  });
 
-  const data = { version: SCHEMA_VERSION, generatedAt: Date.now(), quotes, errors };
-  await mkdir('site', { recursive: true });
-  await writeFile('site/data.json', JSON.stringify(data));
-  console.log(`Wrote site/data.json with ${Object.keys(quotes).length} quotes`);
+  const data = { version: SCHEMA_VERSION, generatedAt: Date.now(), quotes, errors, syncMeta };
+  const { historyHash, dataHash, gooayeSplit } = await emitSplitOutputs(data, { siteDir: 'site', writeFull: true });
+  console.log(`Wrote site/live.json, site/history.json, site/data.json (${Object.keys(quotes).length} quotes, historyHash=${historyHash}, dataHash=${dataHash})`);
+  if (gooayeSplit) {
+    console.log(`Split site/gooaye-data.json -> gooaye-meta.json (${gooayeSplit.metaBytes}B) + gooaye-episodes.json (${gooayeSplit.episodesBytes}B)`);
+  }
   for (const q of Object.values(quotes)) {
     const chg = q.price != null && q.prevClose != null ? q.price - q.prevClose : null;
     console.log(`  ${q.key.padEnd(7)} ${String(q.price).padStart(10)}  prev ${String(q.prevClose).padStart(10)}  chg ${chg?.toFixed(2)}  [${q.source}]`);
@@ -1962,4 +2311,6 @@ async function main() {
   if (Object.keys(quotes).length === 0) process.exit(1);
 }
 
-main();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main();
+}

@@ -1,1 +1,13 @@
 node_modules/
+_dist/
+site/live.json
+site/history.json
+site/gooaye-meta.json
+site/gooaye-episodes.json
+smoke-evidence/
+.venv/
+__pycache__/
+*.pyc
+.env
+cookies.txt
+allcookie.txt
